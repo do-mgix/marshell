@@ -123,8 +123,10 @@ args = ["-i", "{{prompt}}"]
 3. **Despachar o `.md` para o `agy-code` no Dir Y:**
    - Rode `:dispatch agy-code plano-auth.md` (ou `:dispatch agy-code` para escolher o `.md` via picker fuzzy).
    - O `marshell` lê o `.md` do Dir X, entrega o TTY ao `agy` rodando com `cmd.Dir = work_dir` (Dir Y) e registra o despacho na sessão JSONL.
-4. **Inspecionar resultado via shell paginado:**
-   - Rode `:! git status` ou `:! go test ./...` para abrir a saída em **texto puro** paginada (`Página X/Y`). Pressione `Esc` para fechar e voltar exatamente à linha em que estava.
+4. **Inspecionar resultado ou rodar servidores via sub-páginas (`:!cmd`):**
+   - Rode `:! git status`, `:! go test ./...` ou um servidor de desenvolvimento (`:! npm run dev`).
+   - Cada `:!cmd` abre uma sub-página persistente (`1/1 - [cmd]`) que permanece ativa no modo `NORMAL` com saída em **texto puro** e páginas crescendo em tempo real (`Página X/Y`).
+   - Navegue entre sub-páginas com `Ctrl+1`..`Ctrl+9` (ou `Alt+1`..`9` / `1`..`9`), abra uma tela vazia com `Ctrl+t` e feche a sub-página atual com `Ctrl+w`.
 5. **Resetar contexto de forma segura (`:reset`):**
    - Com agentes `agy`, `:reset` **nunca apaga pastas globais como `~/.gemini`**: ele arquiva o JSONL atual em `~/.local/share/marshell/sessions/archive/` e rotaciona para um novo `session_id` limpo, sem chamar nenhum LLM.
 
@@ -133,10 +135,10 @@ args = ["-i", "{{prompt}}"]
 ## Atalhos e Comandos Determinísticos
 
 ### Statusline
-Exibida na barra inferior em qualquer modo (incluindo o título resumido da sessão quando houver espaço):
+Exibida na barra inferior em qualquer modo (incluindo a sub-página ativa `1/1 - [cmd]` e o título resumido da sessão quando houver espaço):
 
 ```text
-[MODO] | agente (role) | dir ativo | título da sessão | Página X/Y
+[MODO] | 1/1 - [cmd] | agente (role) | dir ativo | título da sessão | Página X/Y
 ```
 
 ### Modo `NORMAL` (estilo Vim)
@@ -145,16 +147,20 @@ Exibida na barra inferior em qualquer modo (incluindo o título resumido da sess
 | `j` / `k` | Rola 1 linha para baixo / cima |
 | `Ctrl+d` / `Ctrl+u` | Meia página para baixo / cima |
 | `Ctrl+f` / `Ctrl+b` ou `PgDn` / `PgUp` | Página inteira para baixo / cima |
-| `g` / `G` | Início / fim do buffer (retoma auto-scroll no streaming) |
+| `g` / `G` | Início / fim do buffer (retoma auto-scroll no streaming/logs) |
 | `/` e `n` / `N` | Busca no buffer e navegação entre ocorrências |
+| `Ctrl+1`..`Ctrl+9` (`Alt+1`..`9` ou `1`..`9`) | Alterna entre sub-páginas abertas (`1/1 - [cmd]`) |
+| `Ctrl+t` | Abre uma nova sub-página vazia |
+| `Ctrl+w` | Fecha a sub-página atual (encerra o comando dela se estiver rodando) |
 | `i` | Entra em `INSERT` (foco no campo de prompt; `Esc` volta) |
 | `:` | Entra em `COMMAND` |
 | `Ctrl+p` | Abre o picker fuzzy Telescope de diretórios (`:dir`) |
-| `Ctrl+c` | Cancela o agente/`:!cmd` em execução (`SIGTERM` → `SIGKILL` no process group) ou sai se ocioso |
-| `Esc` | Fecha overlay ativo / volta do `:!cmd` ou `:view` para a conversa |
+| `Ctrl+c` | Cancela o comando/agente ativo (`SIGTERM` → `SIGKILL` no process group) ou sai se ocioso |
+| `Esc` | Sai do modo atual / fecha picker fuzzy (sem fechar a sub-página ativa) |
 
 ### Comandos `:`
-- `:! <cmd>` — Executa `<cmd>` via `sh -c` no `work_dir` atual em overlay paginado de texto puro, compartilhando o mesmo histórico do terminal (`$HISTFILE` / `~/.bash_history` / `~/.zsh_history` / `fish_history`, com navegação por `↑`/`↓` e filtro por prefixo).
+- `:! <cmd>` — Executa `<cmd>` via `sh -c` no `work_dir` atual em uma sub-página persistente (`1/1 - [cmd]`) em texto puro, compartilhando o mesmo histórico do terminal (`$HISTFILE` / `~/.bash_history` / `~/.zsh_history` / `fish_history`, com navegação por `↑`/`↓` e filtro por prefixo). Comandos contínuos (como servidores) continuam rodando e gerando páginas enquanto você navega entre sub-páginas.
+- `:help` / `:h` — Abre a ajuda em uma sub-página dedicada (não é exibida por padrão na inicialização).
 - `:dir [caminho]` — Troca `work_dir` (sem argumentos abre picker Telescope com favoritos, histórico recente e subdiretórios).
 - `:agent [nome]` — Alterna o agente ativo (sem argumentos abre picker fuzzy).
 - `:dispatch <agente> [arquivo.md]` — Despacha um `.md` do Dir X para um subagente rodando no Dir Y.

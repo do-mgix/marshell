@@ -49,6 +49,13 @@ func main() {
 	}
 	defer model.Cleanup()
 
+	// Habilita modifyOtherKeys nível 1 quando rodando em TTY para que Ctrl+1..Ctrl+9
+	// sejam diferenciados sem alterar teclas ASCII padrão (Enter, Esc, Ctrl+c, etc.).
+	if fi, statErr := os.Stdout.Stat(); statErr == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+		_, _ = os.Stdout.WriteString("\x1b[>4;1m")
+		defer func() { _, _ = os.Stdout.WriteString("\x1b[>4;0m") }()
+	}
+
 	p := tea.NewProgram(model, tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "marshell: erro na execução: %v\n", err)

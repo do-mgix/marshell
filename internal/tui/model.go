@@ -54,7 +54,6 @@ type OverlayKind int
 
 const (
 	OverlayNone OverlayKind = iota
-	OverlayShell
 	OverlayDirPicker
 	OverlayAgentPicker
 	OverlayDispatchPicker
@@ -93,36 +92,25 @@ type AppModel struct {
 	mode    Mode
 	overlay OverlayKind
 
-	viewport  viewport.Model
-	shellView viewport.Model
-	promptIn  textarea.Model
-	cmdIn     textinput.Model
-	picker    PickerModel
-	spin      spinner.Model
-	md        *MarkdownRenderer
+	// Sub-páginas (abas): 1/1 - [cmd], chat, doc ou vazio
+	tabs      []*Tab
+	activeTab int
+	nextTabID int
+
+	promptIn textarea.Model
+	cmdIn    textinput.Model
+	picker   PickerModel
+	spin     spinner.Model
+	md       *MarkdownRenderer
 
 	width  int
 	height int
 	ready  bool
 
-	// Estado do viewport principal
-	autoScroll      bool
-	rawMainContent  string
+	// Cache de renderização do histórico da conversa (TabChat)
 	renderedHistory string
 	historyWidth    int
-	viewDocPath     string
-	viewDocRawMD    string
-
-	// Estado do overlay :!cmd (texto puro, sem Glamour)
-	shellCmd        string
-	shellDir        string
-	shellBuf        strings.Builder
-	shellRunning    bool
-	shellAutoScroll bool
 	shellRunID      int
-	shellCh         <-chan shell.Chunk
-	shellCancel     context.CancelFunc
-	shellExitInfo   string
 
 	// Estado de streaming do subagente
 	agentRunning     bool
@@ -219,35 +207,34 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 	sp := spinner.New()
 	sp.Spinner = spinner.MiniDot
 
+	initialTab := newEmptyTab(1, 80, 20)
 	m := &AppModel{
-		cfg:             cfg,
-		styles:          DefaultStyles(),
-		sessions:        mgr,
-		session:         sess,
-		dirHistory:      dirHistory,
-		runners:         runners,
-		shellExec:       shell.NewExecutor(),
-		mode:            ModeNormal,
-		overlay:         OverlayNone,
-		viewport:        viewport.New(80, 20),
-		shellView:       viewport.New(80, 20),
-		promptIn:        ta,
-		cmdIn:           ci,
-		picker:          NewPickerModel(),
-		spin:            sp,
-		md:              NewMarkdownRenderer(78),
-		autoScroll:      true,
-		shellAutoScroll: true,
-		shellHistPath:   shell.ResolveHistoryPath(),
-		shellHistIdx:    -1,
-		statusMsg:       fmt.Sprintf("Sessão %s pronta. i=INSERT | :=COMMAND | Ctrl+p=:dir | :help", sess.Meta.ID),
+		cfg:           cfg,
+		styles:        DefaultStyles(),
+		sessions:      mgr,
+		session:       sess,
+		dirHistory:    dirHistory,
+		runners:       runners,
+		shellExec:     shell.NewExecutor(),
+		mode:          ModeNormal,
+		overlay:       OverlayNone,
+		tabs:          []*Tab{initialTab},
+		activeTab:     0,
+		nextTabID:     1,
+		promptIn:      ta,
+		cmdIn:         ci,
+		picker:        NewPickerModel(),
+		spin:          sp,
+		md:            NewMarkdownRenderer(78),
+		shellHistPath: shell.ResolveHistoryPath(),
+		shellHistIdx:  -1,
+		statusMsg:     "i=INSERT | :=COMMAND | Ctrl+p=:dir | Ctrl+t=nova | Ctrl+w=fechar | :help",
 	}
-	m.refreshMainView(true)
 	return m, nil
 }
 
-// Cleanup cancela quaisquer processos filhos ativos (subagentes ou :!cmd) e aguarda
-// brevemente o encerramento do process group para evitar processos órfãos ao sair.
+// Cleanup cancela quaisquer processos filhos ativos (subagentes ou :!cmd em qualquer sub-página)
+// e aguarda brevemente o encerramento do process group para evitar processos órfãos ao sair.
 func (m *AppModel) Cleanup() {
 	m.persistCwdFile()
 	if m.agentCancel != nil {
@@ -258,13 +245,15 @@ func (m *AppModel) Cleanup() {
 		}
 		m.agentRunning = false
 	}
-	if m.shellCancel != nil {
-		m.shellCancel()
-		m.shellCancel = nil
-		if m.shellCh != nil {
-			waitDrain(m.shellCh, 700*time.Millisecond)
+	for _, tab := range m.tabs {
+		if tab.ShellCancel != nil {
+			tab.ShellCancel()
+			tab.ShellCancel = nil
+			if tab.ShellCh != nil {
+				waitDrain(tab.ShellCh, 700*time.Millisecond)
+			}
+			tab.ShellRunning = false
 		}
-		m.shellRunning = false
 	}
 }
 
@@ -336,6 +325,164 @@ func (m *AppModel) showPromptBox() bool {
 	return m.promptRevealed || m.mode == ModeInsert
 }
 
+func (m *AppModel) currentTab() *Tab {
+	if len(m.tabs) == 0 {
+		m.nextTabID++
+		m.tabs = []*Tab{newEmptyTab(m.nextTabID, max(80, m.width), max(3, m.height-2))}
+		m.activeTab = 0
+	}
+	if m.activeTab < 0 {
+		m.activeTab = 0
+	}
+	if m.activeTab >= len(m.tabs) {
+		m.activeTab = len(m.tabs) - 1
+	}
+	return m.tabs[m.activeTab]
+}
+
+func (m *AppModel) anyShellRunning() bool {
+	for _, tab := range m.tabs {
+		if tab.ShellRunning {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *AppModel) findShellTabByRunID(runID int) (*Tab, int) {
+	for i, tab := range m.tabs {
+		if tab.Kind == TabShell && tab.ShellRunID == runID {
+			return tab, i
+		}
+	}
+	return nil, -1
+}
+
+func (m *AppModel) findChatTab() (*Tab, int) {
+	for i, tab := range m.tabs {
+		if tab.Kind == TabChat {
+			return tab, i
+		}
+	}
+	return nil, -1
+}
+
+func (m *AppModel) ensureChatTab() *Tab {
+	if tab, idx := m.findChatTab(); tab != nil {
+		m.activeTab = idx
+		return tab
+	}
+	cur := m.currentTab()
+	if cur.Kind == TabEmpty {
+		cur.Kind = TabChat
+		cur.Title = "chat"
+		cur.AutoScroll = true
+		return cur
+	}
+	m.nextTabID++
+	tab := newEmptyTab(m.nextTabID, max(10, m.width), m.viewportHeightFor(&Tab{Kind: TabChat}))
+	tab.Kind = TabChat
+	tab.Title = "chat"
+	m.tabs = append(m.tabs, tab)
+	m.activeTab = len(m.tabs) - 1
+	return tab
+}
+
+func (m *AppModel) openDocTab(path, title, rawMD string) *Tab {
+	for i, tab := range m.tabs {
+		if tab.Kind == TabDoc && tab.DocPath == path {
+			tab.Title = title
+			tab.DocRawMD = rawMD
+			m.activeTab = i
+			m.renderDocTab(tab, true)
+			return tab
+		}
+	}
+	var tab *Tab
+	cur := m.currentTab()
+	if cur.Kind == TabEmpty {
+		tab = cur
+	} else {
+		m.nextTabID++
+		tab = newEmptyTab(m.nextTabID, max(10, m.width), m.viewportHeightFor(&Tab{Kind: TabDoc}))
+		m.tabs = append(m.tabs, tab)
+		m.activeTab = len(m.tabs) - 1
+	}
+	tab.Kind = TabDoc
+	tab.Title = title
+	tab.DocPath = path
+	tab.DocRawMD = rawMD
+	tab.AutoScroll = false
+	m.relayout()
+	m.renderDocTab(tab, true)
+	return tab
+}
+
+func (m *AppModel) renderDocTab(tab *Tab, resetTop bool) {
+	if tab == nil || tab.Kind != TabDoc {
+		return
+	}
+	mdWidth := max(20, m.width-2)
+	m.md.SetWidth(mdWidth)
+	rendered := m.md.Render(tab.DocRawMD)
+	tab.RawContent = rendered
+	tab.Viewport.SetContent(rendered)
+	if resetTop {
+		tab.Viewport.GotoTop()
+	}
+}
+
+func (m *AppModel) openEmptyTab() {
+	m.nextTabID++
+	tab := newEmptyTab(m.nextTabID, max(10, m.width), m.viewportHeightFor(&Tab{Kind: TabEmpty}))
+	m.tabs = append(m.tabs, tab)
+	m.activeTab = len(m.tabs) - 1
+	m.relayout()
+	m.statusMsg = fmt.Sprintf("Nova sub-página %s aberta.", formatTabBadge(m.activeTab, len(m.tabs), tab, ""))
+}
+
+func (m *AppModel) closeCurrentTab() {
+	tab := m.currentTab()
+	if tab.ShellCancel != nil {
+		tab.ShellCancel()
+		tab.ShellCancel = nil
+		if tab.ShellCh != nil {
+			waitDrain(tab.ShellCh, 300*time.Millisecond)
+		}
+		tab.ShellRunning = false
+	}
+	if len(m.tabs) <= 1 {
+		m.nextTabID++
+		m.tabs[0] = newEmptyTab(m.nextTabID, max(10, m.width), m.viewportHeightFor(&Tab{Kind: TabEmpty}))
+		m.activeTab = 0
+		m.relayout()
+		m.statusMsg = "Sub-página fechada."
+		return
+	}
+	m.tabs = append(m.tabs[:m.activeTab], m.tabs[m.activeTab+1:]...)
+	if m.activeTab >= len(m.tabs) {
+		m.activeTab = len(m.tabs) - 1
+	}
+	m.relayout()
+	cur := m.currentTab()
+	m.statusMsg = fmt.Sprintf("Sub-página fechada → %s", formatTabBadge(m.activeTab, len(m.tabs), cur, ""))
+}
+
+func (m *AppModel) selectTab(num int) {
+	idx := num - 1
+	if idx < 0 || idx >= len(m.tabs) {
+		m.statusMsg = fmt.Sprintf("Sub-página %d não existe (%d aberta(s)).", num, len(m.tabs))
+		return
+	}
+	m.activeTab = idx
+	cur := m.currentTab()
+	if cur.Kind == TabChat {
+		m.refreshChatTab(false)
+	}
+	m.relayout()
+	m.statusMsg = fmt.Sprintf("Sub-página %s", formatTabBadge(m.activeTab, len(m.tabs), cur, ""))
+}
+
 func (m *AppModel) persistCwdFile() {
 	if m.cwdFile == "" || m.session == nil || m.session.Meta.WorkDir == "" {
 		return
@@ -362,7 +509,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleInteractiveDone(msg)
 
 	case spinner.TickMsg:
-		if m.agentRunning || m.shellRunning {
+		if m.agentRunning || m.anyShellRunning() {
 			var cmd tea.Cmd
 			m.spin, cmd = m.spin.Update(msg)
 			return m, cmd
@@ -394,6 +541,15 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		default:
 			return m.updateNormal(msg)
 		}
+
+	default:
+		// Detecta Ctrl+1..Ctrl+9 entregues via CSI u / xterm modifyOtherKeys.
+		if !m.isPickerOverlay() && m.mode == ModeNormal {
+			if num, ok := parseCtrlDigitFromMsg(msg); ok {
+				m.selectTab(num)
+				return m, nil
+			}
+		}
 	}
 
 	return m, nil
@@ -409,11 +565,13 @@ func (m *AppModel) isPickerOverlay() bool {
 }
 
 func (m *AppModel) handleCtrlC() (tea.Model, tea.Cmd) {
-	if m.overlay == OverlayShell && m.shellRunning && m.shellCancel != nil {
-		m.shellCancel()
-		m.shellCancel = nil
-		m.shellRunning = false
-		m.statusMsg = "Comando :! cancelado via Ctrl+c."
+	cur := m.currentTab()
+	if cur.Kind == TabShell && cur.ShellRunning && cur.ShellCancel != nil {
+		cur.ShellCancel()
+		cur.ShellCancel = nil
+		cur.ShellRunning = false
+		cur.ShellExitInfo = "cancelado"
+		m.statusMsg = fmt.Sprintf("Comando :! %s cancelado via Ctrl+c.", cur.ShellCmd)
 		return m, nil
 	}
 	if m.agentRunning && m.agentCancel != nil {
@@ -426,27 +584,30 @@ func (m *AppModel) handleCtrlC() (tea.Model, tea.Cmd) {
 	return m, tea.Quit
 }
 
+func (m *AppModel) viewportHeightFor(tab *Tab) int {
+	// Base: 1 statusline + 1 bottomBar
+	reserved := 2
+	if m.showPromptBox() {
+		reserved += 5
+	}
+	if tab != nil && tab.hasHeader() {
+		reserved += 1
+	}
+	if m.height <= 0 {
+		return 20
+	}
+	return max(3, m.height-reserved)
+}
+
 func (m *AppModel) relayout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
 	}
 
-	// Layout principal:
-	// Sem promptBox (antes do primeiro input): viewport + 1 statusline + 1 bottomBar
-	// Com promptBox: viewport + 5 promptBox + 1 statusline + 1 bottomBar
-	vpReserved := 2
-	if m.showPromptBox() {
-		vpReserved = 7
+	for _, tab := range m.tabs {
+		tab.Viewport.Width = m.width
+		tab.Viewport.Height = m.viewportHeightFor(tab)
 	}
-	vpHeight := max(3, m.height-vpReserved)
-	m.viewport.Width = m.width
-	m.viewport.Height = vpHeight
-
-	// Layout do overlay :!cmd:
-	// 1 statusline + 1 header + shellView + 1 bottomBar
-	shellHeight := max(3, m.height-3)
-	m.shellView.Width = m.width
-	m.shellView.Height = shellHeight
 
 	m.promptIn.SetWidth(max(10, m.width-4))
 	m.cmdIn.Width = max(10, m.width-4)
@@ -455,30 +616,26 @@ func (m *AppModel) relayout() {
 	if m.historyWidth != mdWidth {
 		m.md.SetWidth(mdWidth)
 		m.historyWidth = 0 // força re-render do cache na nova largura
-		m.refreshMainView(false)
+		m.refreshChatTab(false)
+		for _, tab := range m.tabs {
+			if tab.Kind == TabDoc {
+				m.renderDocTab(tab, false)
+			}
+		}
 	}
 }
 
 func (m *AppModel) activeViewport() *viewport.Model {
-	if m.overlay == OverlayShell {
-		return &m.shellView
-	}
-	return &m.viewport
+	return &m.currentTab().Viewport
 }
 
 func (m *AppModel) activeSearchContent() string {
-	if m.overlay == OverlayShell {
-		return m.shellBuf.String()
-	}
-	return m.rawMainContent
+	return m.currentTab().RawContent
 }
 
 func (m *AppModel) syncActiveAutoScroll() {
-	if m.overlay == OverlayShell {
-		m.shellAutoScroll = m.shellView.AtBottom()
-	} else {
-		m.autoScroll = m.viewport.AtBottom()
-	}
+	tab := m.currentTab()
+	tab.AutoScroll = tab.Viewport.AtBottom()
 }
 
 func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -521,9 +678,6 @@ func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.cmdIn.Focus()
 		return m, textinput.Blink
 	case "i":
-		if m.overlay == OverlayShell {
-			return m, nil
-		}
 		m.mode = ModeInsert
 		m.errMsg = ""
 		m.relayout()
@@ -539,27 +693,19 @@ func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.cmdIn.Focus()
 		return m, textinput.Blink
 	case "ctrl+p":
-		if m.overlay == OverlayShell {
-			return m, nil
-		}
 		return m, m.openDirPicker()
+	case "ctrl+t":
+		m.openEmptyTab()
+		return m, nil
+	case "ctrl+w":
+		m.closeCurrentTab()
+		return m, nil
 	case "esc":
 		m.errMsg = ""
-		if m.overlay == OverlayShell {
-			if m.shellRunning && m.shellCancel != nil {
-				m.shellCancel()
-				m.shellCancel = nil
-				m.shellRunning = false
-			}
-			m.overlay = OverlayNone
-			m.statusMsg = "Overlay :! fechado."
+	default:
+		if num, ok := parseTabJumpKey(msg.String(), true); ok {
+			m.selectTab(num)
 			return m, nil
-		}
-		if m.viewDocPath != "" {
-			m.viewDocPath = ""
-			m.viewDocRawMD = ""
-			m.refreshMainView(false)
-			m.statusMsg = "Retornou para a conversa."
 		}
 	}
 	return m, nil
@@ -778,10 +924,8 @@ func (m *AppModel) executeCommand(raw string) (tea.Model, tea.Cmd) {
 
 	case CmdHelp:
 		m.overlay = OverlayNone
-		m.viewDocPath = "[ajuda]"
-		m.viewDocRawMD = m.welcomeMarkdown()
-		m.refreshMainView(true)
-		m.statusMsg = "Ajuda exibida (Esc volta para a conversa)."
+		m.openDocTab("[ajuda]", "help", m.helpMarkdown())
+		m.statusMsg = "Ajuda exibida (Ctrl+w fecha)."
 		return m, nil
 
 	case CmdShell:
@@ -839,14 +983,9 @@ func (m *AppModel) executeCommand(raw string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// --- Fase 3: Executor :!cmd em texto puro ---
+// --- Fase 3: Executor :!cmd em sub-página persistente de texto puro ---
 
 func (m *AppModel) startShellCommand(command string) (tea.Model, tea.Cmd) {
-	if m.shellRunning && m.shellCancel != nil {
-		m.shellCancel()
-		m.shellCancel = nil
-	}
-
 	_ = shell.AppendHistory(m.shellHistPath, command)
 	m.shellHistCache, _ = shell.LoadHistory(m.shellHistPath)
 
@@ -863,21 +1002,40 @@ func (m *AppModel) startShellCommand(command string) (tea.Model, tea.Cmd) {
 	}
 
 	m.shellRunID++
-	m.shellCmd = command
-	m.shellDir = dir
-	m.shellBuf.Reset()
-	m.shellRunning = true
-	m.shellAutoScroll = true
-	m.shellCh = ch
-	m.shellCancel = cancel
-	m.shellExitInfo = "executando..."
-	m.overlay = OverlayShell
+	runID := m.shellRunID
 
-	m.shellView.SetContent("(executando...)")
-	m.shellView.GotoTop()
-	m.statusMsg = fmt.Sprintf("Executando :! %s em %s (Esc fecha, Ctrl+c cancela)", command, shortenHome(dir))
+	// Reutiliza a sub-página atual se estiver vazia; caso contrário, abre nova sub-página
+	// preservando comandos/servidores em execução e saídas anteriores nas outras sub-páginas.
+	var tab *Tab
+	cur := m.currentTab()
+	if cur.Kind == TabEmpty {
+		tab = cur
+	} else {
+		m.nextTabID++
+		tab = newEmptyTab(m.nextTabID, max(10, m.width), m.viewportHeightFor(&Tab{Kind: TabShell}))
+		m.tabs = append(m.tabs, tab)
+		m.activeTab = len(m.tabs) - 1
+	}
 
-	return m, waitShellChunk(m.shellRunID, ch)
+	tab.Kind = TabShell
+	tab.Title = command
+	tab.ShellCmd = command
+	tab.ShellDir = dir
+	tab.ShellBuf.Reset()
+	tab.ShellRunning = true
+	tab.ShellRunID = runID
+	tab.ShellCh = ch
+	tab.ShellCancel = cancel
+	tab.ShellExitInfo = "executando..."
+	tab.AutoScroll = true
+	tab.RawContent = ""
+	tab.Viewport.SetContent("(executando...)")
+	tab.Viewport.GotoTop()
+
+	m.relayout()
+	m.statusMsg = fmt.Sprintf("Executando :! %s em %s (Ctrl+c cancela, Ctrl+w fecha)", command, shortenHome(dir))
+
+	return m, tea.Batch(waitShellChunk(runID, ch), m.spin.Tick)
 }
 
 func waitShellChunk(runID int, ch <-chan shell.Chunk) tea.Cmd {
@@ -891,39 +1049,44 @@ func waitShellChunk(runID int, ch <-chan shell.Chunk) tea.Cmd {
 }
 
 func (m *AppModel) handleShellChunk(msg shellChunkMsg) (tea.Model, tea.Cmd) {
-	if msg.runID != m.shellRunID {
+	tab, idx := m.findShellTabByRunID(msg.runID)
+	if tab == nil {
 		return m, nil
 	}
 	if msg.chunk.Text != "" {
-		m.shellBuf.WriteString(msg.chunk.Text)
-		m.updateShellViewport()
+		tab.ShellBuf.WriteString(msg.chunk.Text)
+		m.updateShellTabViewport(tab)
 	}
 	if msg.chunk.Done {
-		m.shellRunning = false
-		if m.shellCancel != nil {
-			m.shellCancel()
-			m.shellCancel = nil
+		tab.ShellRunning = false
+		if tab.ShellCancel != nil {
+			tab.ShellCancel()
+			tab.ShellCancel = nil
 		}
-		if m.shellBuf.Len() == 0 {
-			m.shellBuf.WriteString("(sem saída)")
+		if tab.ShellBuf.Len() == 0 {
+			tab.ShellBuf.WriteString("(sem saída)")
 		}
 		if msg.chunk.Err != nil {
-			m.shellExitInfo = fmt.Sprintf("exit %d (%s)", msg.chunk.ExitCode, msg.chunk.Duration.Round(time.Millisecond))
+			tab.ShellExitInfo = fmt.Sprintf("exit %d (%s)", msg.chunk.ExitCode, msg.chunk.Duration.Round(time.Millisecond))
 		} else {
-			m.shellExitInfo = fmt.Sprintf("exit 0 (%s)", msg.chunk.Duration.Round(time.Millisecond))
+			tab.ShellExitInfo = fmt.Sprintf("exit 0 (%s)", msg.chunk.Duration.Round(time.Millisecond))
 		}
-		m.updateShellViewport()
-		m.statusMsg = fmt.Sprintf(":! %s concluído (%s) — Esc fecha", m.shellCmd, m.shellExitInfo)
+		m.updateShellTabViewport(tab)
+		if idx == m.activeTab {
+			m.statusMsg = fmt.Sprintf(":! %s concluído (%s) — Ctrl+w fecha", tab.ShellCmd, tab.ShellExitInfo)
+		}
 		return m, nil
 	}
-	return m, waitShellChunk(m.shellRunID, m.shellCh)
+	return m, waitShellChunk(msg.runID, tab.ShellCh)
 }
 
-func (m *AppModel) updateShellViewport() {
-	wasAtBottom := m.shellView.AtBottom()
-	m.shellView.SetContent(m.shellBuf.String())
-	if m.shellAutoScroll || wasAtBottom {
-		m.shellView.GotoBottom()
+func (m *AppModel) updateShellTabViewport(tab *Tab) {
+	tab.RawContent = tab.ShellBuf.String()
+	wasAtBottom := tab.Viewport.AtBottom()
+	tab.Viewport.SetContent(tab.RawContent)
+	if tab.AutoScroll || wasAtBottom {
+		tab.Viewport.GotoBottom()
+		tab.AutoScroll = true
 	}
 }
 
@@ -1063,10 +1226,6 @@ func (m *AppModel) applyWorkDir(target string) error {
 	_ = m.dirHistory.Record(target)
 	_ = m.sessions.SaveMeta(m.session)
 	m.persistCwdFile()
-	if m.viewDocPath == "" && len(m.session.Messages) == 0 {
-		m.historyWidth = 0
-		m.refreshMainView(false)
-	}
 	return nil
 }
 
@@ -1100,10 +1259,8 @@ func (m *AppModel) openMarkdownView(rawPath string) (tea.Model, tea.Cmd) {
 		m.errMsg = fmt.Sprintf("erro ao abrir %s: %v", p, err)
 		return m, nil
 	}
-	m.viewDocPath = p
-	m.viewDocRawMD = string(data)
-	m.refreshMainView(true)
-	m.statusMsg = fmt.Sprintf("Visualizando %s (Esc volta para a conversa).", shortenHome(p))
+	m.openDocTab(p, filepath.Base(p), string(data))
+	m.statusMsg = fmt.Sprintf("Visualizando %s (Ctrl+w fecha).", shortenHome(p))
 	return m, nil
 }
 
@@ -1189,17 +1346,16 @@ func (m *AppModel) startAgentPrompt(agentName, prompt, specFile string) (tea.Mod
 				Dir:     runDir,
 				Content: fmt.Sprintf("Falha ao preparar modo interativo de `%s`: %v", agentName, err),
 			})
+			m.ensureChatTab()
 			m.historyWidth = 0
-			m.viewDocPath = ""
-			m.refreshMainView(false)
+			m.refreshChatTab(false)
 			m.errMsg = err.Error()
 			return m, nil
 		}
 
-		m.viewDocPath = ""
-		m.viewDocRawMD = ""
+		m.ensureChatTab()
 		m.historyWidth = 0
-		m.refreshMainView(false)
+		m.refreshChatTab(false)
 		m.statusMsg = fmt.Sprintf("Sessão interativa de %s em %s...", agentName, shortenHome(execCmd.Dir))
 		startedAt := time.Now()
 		effectiveDir := execCmd.Dir
@@ -1223,15 +1379,14 @@ func (m *AppModel) startAgentPrompt(agentName, prompt, specFile string) (tea.Mod
 			Dir:     runDir,
 			Content: fmt.Sprintf("Falha ao iniciar agente `%s`: %v", agentName, err),
 		})
+		m.ensureChatTab()
 		m.historyWidth = 0
-		m.viewDocPath = ""
-		m.refreshMainView(false)
+		m.refreshChatTab(false)
 		m.errMsg = err.Error()
 		return m, nil
 	}
 
-	m.viewDocPath = ""
-	m.viewDocRawMD = ""
+	chatTab := m.ensureChatTab()
 	m.agentRunID++
 	m.agentRunning = true
 	m.agentTarget = agentName
@@ -1242,9 +1397,10 @@ func (m *AppModel) startAgentPrompt(agentName, prompt, specFile string) (tea.Mod
 	m.agentErr = nil
 	m.streamRendered = ""
 	m.streamLastRender = time.Time{}
-	m.autoScroll = true
+	chatTab.AutoScroll = true
 	m.historyWidth = 0
-	m.refreshMainView(false)
+	m.relayout()
+	m.refreshChatTab(false)
 	m.statusMsg = fmt.Sprintf("Executando %s em %s... (Ctrl+c cancela)", agentName, shortenHome(runDir))
 
 	return m, tea.Batch(waitAgentChunk(m.agentRunID, ch), m.spin.Tick)
@@ -1269,8 +1425,9 @@ func (m *AppModel) handleInteractiveDone(msg interactiveDoneMsg) (tea.Model, tea
 		Dir:     msg.dir,
 		Content: content,
 	})
+	m.ensureChatTab()
 	m.historyWidth = 0
-	m.refreshMainView(false)
+	m.refreshChatTab(false)
 	return m, nil
 }
 
@@ -1292,9 +1449,7 @@ func (m *AppModel) handleAgentChunk(msg agentChunkMsg) (tea.Model, tea.Cmd) {
 	case agent.EventChunk:
 		if msg.event.Text != "" {
 			m.agentBuf.WriteString(msg.event.Text)
-			if m.viewDocPath == "" {
-				m.updateStreamingViewport()
-			}
+			m.updateStreamingViewport()
 		}
 		return m, waitAgentChunk(m.agentRunID, m.agentCh)
 
@@ -1334,9 +1489,7 @@ func (m *AppModel) handleAgentChunk(msg agentChunkMsg) (tea.Model, tea.Cmd) {
 		})
 		m.agentBuf.Reset()
 		m.historyWidth = 0
-		if m.viewDocPath == "" {
-			m.refreshMainView(false)
-		}
+		m.refreshChatTab(false)
 
 		// Verificação segura de troca de work_dir sugerida pelo agente.
 		if suggested, ok := agent.DetectWorkDirSuggestion(reply); ok {
@@ -1393,9 +1546,10 @@ func (m *AppModel) handleReset() (tea.Model, tea.Cmd) {
 			Content: notice,
 		})
 		m.historyWidth = 0
-		m.viewDocPath = ""
-		m.autoScroll = true
-		m.refreshMainView(true)
+		if chatTab, _ := m.findChatTab(); chatTab != nil {
+			chatTab.AutoScroll = true
+			m.refreshChatTab(true)
+		}
 		m.statusMsg = fmt.Sprintf("Reset (%s): nova sessão %s (JSONL anterior arquivado).", agentName, fresh.Meta.ID)
 		return m, nil
 	}
@@ -1421,8 +1575,7 @@ func (m *AppModel) handleReset() (tea.Model, tea.Cmd) {
 		Content: notice,
 	})
 	m.historyWidth = 0
-	m.viewDocPath = ""
-	m.refreshMainView(false)
+	m.refreshChatTab(false)
 	m.statusMsg = fmt.Sprintf("Contexto de %s resetado localmente.", agentName)
 	return m, nil
 }
@@ -1437,11 +1590,12 @@ func (m *AppModel) handleSessionCommand(cmd Command) (tea.Model, tea.Cmd) {
 		}
 		m.session = s
 		m.promptRevealed = false
-		m.viewDocPath = ""
 		m.historyWidth = 0
-		m.autoScroll = true
+		if chatTab, _ := m.findChatTab(); chatTab != nil {
+			chatTab.AutoScroll = true
+			m.refreshChatTab(true)
+		}
 		m.relayout()
-		m.refreshMainView(true)
 		if s.Meta.HasTitle() {
 			m.statusMsg = fmt.Sprintf("Nova sessão criada: %q (%s)", s.Meta.DisplayTitle(), s.Meta.ID)
 		} else {
@@ -1458,7 +1612,7 @@ func (m *AppModel) handleSessionCommand(cmd Command) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.historyWidth = 0
-		m.refreshMainView(false)
+		m.refreshChatTab(false)
 		m.statusMsg = fmt.Sprintf("Título da sessão atualizado: %q", m.session.Meta.Title)
 		return m, nil
 
@@ -1482,11 +1636,16 @@ func (m *AppModel) loadSessionByID(id string) (tea.Model, tea.Cmd) {
 		_ = m.dirHistory.Record(s.Meta.WorkDir)
 		m.persistCwdFile()
 	}
-	m.viewDocPath = ""
 	m.historyWidth = 0
-	m.autoScroll = true
-	m.relayout()
-	m.refreshMainView(false)
+	if len(s.Messages) > 0 {
+		chatTab := m.ensureChatTab()
+		chatTab.AutoScroll = true
+		m.relayout()
+		m.refreshChatTab(false)
+	} else {
+		m.relayout()
+		m.refreshChatTab(true)
+	}
 	if s.Meta.HasTitle() {
 		m.statusMsg = fmt.Sprintf("Sessão %q (%s) carregada (%d mensagens).", s.Meta.DisplayTitle(), s.Meta.ID, len(s.Messages))
 	} else {
@@ -1495,23 +1654,23 @@ func (m *AppModel) loadSessionByID(id string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-// --- Renderização do viewport principal ---
+// --- Renderização do viewport de chat (TabChat) ---
 
-func (m *AppModel) refreshMainView(resetTop bool) {
-	if m.viewDocPath != "" {
-		rendered := m.md.Render(m.viewDocRawMD)
-		m.rawMainContent = rendered
-		m.viewport.SetContent(rendered)
-		if resetTop {
-			m.viewport.GotoTop()
-		}
+func (m *AppModel) refreshChatTab(resetTop bool) {
+	chatTab, _ := m.findChatTab()
+	if chatTab == nil {
 		return
 	}
 
 	mdWidth := max(20, m.width-2)
 	if m.historyWidth != mdWidth {
 		m.md.SetWidth(mdWidth)
-		m.renderedHistory = m.md.Render(m.buildConversationMarkdown())
+		rawMD := m.buildConversationMarkdown()
+		if rawMD == "" {
+			m.renderedHistory = ""
+		} else {
+			m.renderedHistory = m.md.Render(rawMD)
+		}
 		m.historyWidth = mdWidth
 	}
 
@@ -1519,20 +1678,24 @@ func (m *AppModel) refreshMainView(resetTop bool) {
 	if m.agentRunning {
 		content = m.appendStreamingBlock(content)
 	}
-	m.rawMainContent = content
+	chatTab.RawContent = content
 
-	wasAtBottom := m.viewport.AtBottom()
-	m.viewport.SetContent(content)
+	wasAtBottom := chatTab.Viewport.AtBottom()
+	chatTab.Viewport.SetContent(content)
 	if resetTop {
-		m.viewport.GotoTop()
-		m.autoScroll = m.viewport.AtBottom()
-	} else if m.autoScroll || wasAtBottom {
-		m.viewport.GotoBottom()
-		m.autoScroll = true
+		chatTab.Viewport.GotoTop()
+		chatTab.AutoScroll = chatTab.Viewport.AtBottom()
+	} else if chatTab.AutoScroll || wasAtBottom {
+		chatTab.Viewport.GotoBottom()
+		chatTab.AutoScroll = true
 	}
 }
 
 func (m *AppModel) updateStreamingViewport() {
+	chatTab, _ := m.findChatTab()
+	if chatTab == nil {
+		return
+	}
 	now := time.Now()
 	raw := m.agentBuf.String()
 	if raw != "" && (m.streamLastRender.IsZero() || now.Sub(m.streamLastRender) >= streamRenderInterval) {
@@ -1540,12 +1703,12 @@ func (m *AppModel) updateStreamingViewport() {
 		m.streamLastRender = now
 	}
 	content := m.appendStreamingBlock(m.renderedHistory)
-	m.rawMainContent = content
-	wasAtBottom := m.viewport.AtBottom()
-	m.viewport.SetContent(content)
-	if m.autoScroll || wasAtBottom {
-		m.viewport.GotoBottom()
-		m.autoScroll = true
+	chatTab.RawContent = content
+	wasAtBottom := chatTab.Viewport.AtBottom()
+	chatTab.Viewport.SetContent(content)
+	if chatTab.AutoScroll || wasAtBottom {
+		chatTab.Viewport.GotoBottom()
+		chatTab.AutoScroll = true
 	}
 }
 
@@ -1566,7 +1729,7 @@ func (m *AppModel) appendStreamingBlock(base string) string {
 
 func (m *AppModel) buildConversationMarkdown() string {
 	if m.session == nil || len(m.session.Messages) == 0 {
-		return m.welcomeMarkdown()
+		return ""
 	}
 	var sb strings.Builder
 	if m.session.Meta.HasTitle() {
@@ -1589,7 +1752,7 @@ func (m *AppModel) buildConversationMarkdown() string {
 	return sb.String()
 }
 
-func (m *AppModel) welcomeMarkdown() string {
+func (m *AppModel) helpMarkdown() string {
 	sessionDisplay := fmt.Sprintf("`%s`", m.session.Meta.ID)
 	if m.session.Meta.HasTitle() {
 		sessionDisplay = fmt.Sprintf("%s (`%s`)", m.session.Meta.DisplayTitle(), m.session.Meta.ID)
@@ -1609,17 +1772,21 @@ Orquestrador TUI de subagentes com separação explícita de diretórios:
 - `+"`Ctrl+f` / `Ctrl+b`"+` ou `+"`PgDn` / `PgUp`"+` — página inteira
 - `+"`g` / `G`"+` — início / fim
 - `+"`/`"+` — buscar no buffer (`+"`n` / `N`"+` próxima/anterior)
+- `+"`Ctrl+1`..`Ctrl+9`"+` (ou `+"`Alt+1`..`9` / `1`..`9`"+`) — alternar sub-página (`+"`1/1 - [cmd]`"+`)
+- `+"`Ctrl+t`"+` — abrir nova sub-página vazia
+- `+"`Ctrl+w`"+` — fechar sub-página atual (encerra o comando dela se ativo)
 - `+"`i`"+` — entrar em `+"`INSERT`"+` (enviar prompt)
 - `+"`:`"+` — entrar em `+"`COMMAND`"+`
 - `+"`Ctrl+p`"+` — picker fuzzy Telescope (`+"`:dir`"+`)
-- `+"`Esc`"+` — fechar overlay / voltar para a conversa
+- `+"`Ctrl+c`"+` — cancela comando/agente ativo ou encerra o marshell
 
 ## Comandos determinísticos
-- `+"`:! <cmd>`"+` — executa comando shell no diretório ativo (overlay paginado em texto puro)
+- `+"`:! <cmd>`"+` — executa comando shell no `+"`work_dir`"+` em sub-página persistente (histórico compartilhado com o terminal)
 - `+"`:dir [caminho]`"+` — troca `+"`work_dir`"+` (sem argumento abre picker Telescope)
 - `+"`:agent [nome]`"+` — alterna o agente ativo (sem argumento abre picker fuzzy)
 - `+"`:dispatch <agente> [arquivo.md]`"+` — envia um plano `+"`.md`"+` do Dir X para um subagente no Dir Y
-- `+"`:view [arquivo.md]`"+` — visualiza um `+"`.md`"+` de pesquisa no pager
+- `+"`:view [arquivo.md]`"+` — visualiza um `+"`.md`"+` de pesquisa em uma sub-página
+- `+"`:help`"+` — abre esta ajuda em uma sub-página
 - `+"`:reset`"+` — limpa/arquiva o contexto local sem chamar LLM
 - `+"`:session [new|list|load <id>|title <título>]`"+` — gerencia sessões persistidas em JSONL
 - `+"`:q` / `:quit`"+` — encerra com limpeza de processos filhos
@@ -1636,29 +1803,37 @@ func (m *AppModel) View() string {
 	statusLine := m.renderStatusLine()
 	bottomBar := m.renderBottomBar()
 
-	if m.overlay == OverlayShell {
-		hdrText := fmt.Sprintf(":! %s   [%s]   %s   (Esc fecha)", m.shellCmd, shortenHome(m.shellDir), m.shellExitInfo)
-		hdr := m.styles.OverlayHeader.Width(m.width).MaxHeight(1).Render(truncateRunes(hdrText, max(10, m.width-2)))
-		return lipgloss.JoinVertical(lipgloss.Left, hdr, m.shellView.View(), statusLine, bottomBar)
-	}
-
 	if m.isPickerOverlay() {
 		pickerView := m.picker.View(m.width, max(8, m.height-2), m.styles)
 		centered := lipgloss.Place(m.width, max(3, m.height-2), lipgloss.Center, lipgloss.Center, pickerView)
 		return lipgloss.JoinVertical(lipgloss.Left, centered, statusLine, bottomBar)
 	}
 
-	if !m.showPromptBox() {
-		return lipgloss.JoinVertical(lipgloss.Left, m.viewport.View(), statusLine, bottomBar)
+	tab := m.currentTab()
+	var parts []string
+	if tab.Kind == TabShell {
+		hdrText := fmt.Sprintf(":! %s   [%s]   %s   (Ctrl+w fecha)", tab.ShellCmd, shortenHome(tab.ShellDir), tab.ShellExitInfo)
+		hdr := m.styles.OverlayHeader.Width(m.width).MaxHeight(1).Render(truncateRunes(hdrText, max(10, m.width-2)))
+		parts = append(parts, hdr)
+	} else if tab.Kind == TabDoc {
+		hdrText := fmt.Sprintf("[%s]   %s   (Ctrl+w fecha)", tab.Title, shortenHome(tab.DocPath))
+		hdr := m.styles.OverlayHeader.Width(m.width).MaxHeight(1).Render(truncateRunes(hdrText, max(10, m.width-2)))
+		parts = append(parts, hdr)
 	}
 
-	promptStyle := m.styles.PromptBox
-	if m.mode == ModeInsert {
-		promptStyle = m.styles.PromptBoxFocus
-	}
-	promptBox := promptStyle.Width(max(10, m.width-2)).Render(m.promptIn.View())
+	parts = append(parts, tab.Viewport.View())
 
-	return lipgloss.JoinVertical(lipgloss.Left, m.viewport.View(), promptBox, statusLine, bottomBar)
+	if m.showPromptBox() {
+		promptStyle := m.styles.PromptBox
+		if m.mode == ModeInsert {
+			promptStyle = m.styles.PromptBoxFocus
+		}
+		promptBox := promptStyle.Width(max(10, m.width-2)).Render(m.promptIn.View())
+		parts = append(parts, promptBox)
+	}
+
+	parts = append(parts, statusLine, bottomBar)
+	return lipgloss.JoinVertical(lipgloss.Left, parts...)
 }
 
 func (m *AppModel) renderStatusLine() string {
@@ -1677,6 +1852,13 @@ func (m *AppModel) renderStatusLine() string {
 	}
 	modeBadge := modeStyle.Render("[" + m.mode.String() + "]")
 
+	tab := m.currentTab()
+	spinView := ""
+	if tab.Kind == TabShell && tab.ShellRunning {
+		spinView = m.spin.View()
+	}
+	tabBadge := m.styles.TabBadge.Render(formatTabBadge(m.activeTab, len(m.tabs), tab, spinView))
+
 	agentStyle := m.styles.AgentCode
 	roleName := config.RoleCode
 	if a := m.currentAgentConfig(); a != nil {
@@ -1686,29 +1868,20 @@ func (m *AppModel) renderStatusLine() string {
 		}
 	}
 	agentLabel := fmt.Sprintf("%s (%s)", m.activeAgentName(), roleName)
-	if m.overlay == OverlayShell {
-		agentLabel = "shell (:!)"
-	}
 	agentBadge := agentStyle.Render(agentLabel)
 
 	sep := m.styles.Dim.Render(" | ")
 
-	activeVP := m.viewport
-	if m.overlay == OverlayShell {
-		activeVP = m.shellView
-	}
-	pageBadge := m.styles.PageBadge.Render(FormatPage(ViewportPage(activeVP)))
+	pageBadge := m.styles.PageBadge.Render(FormatPage(ViewportPage(tab.Viewport)))
 	right := lipgloss.JoinHorizontal(lipgloss.Center, sep, pageBadge)
 
-	// Calcula o orçamento disponível para dirBadge (preservando espaço para streaming e título da sessão).
+	// Calcula o orçamento disponível para dirBadge (preservando espaço para sub-página, streaming e título da sessão).
 	var extraLeft string
 	if m.agentRunning {
 		extraLeft = lipgloss.JoinHorizontal(lipgloss.Center, sep, m.styles.StreamingBadge.Render(m.spin.View()+" stream"))
-	} else if m.shellRunning {
-		extraLeft = lipgloss.JoinHorizontal(lipgloss.Center, sep, m.styles.StreamingBadge.Render(m.spin.View()+" :!"))
 	}
-	baseLeft := lipgloss.JoinHorizontal(lipgloss.Center, modeBadge, sep, agentBadge)
-	hasTitle := m.overlay != OverlayShell && m.session != nil && m.session.Meta.HasTitle()
+	baseLeft := lipgloss.JoinHorizontal(lipgloss.Center, modeBadge, sep, tabBadge, sep, agentBadge)
+	hasTitle := tab.Kind != TabShell && m.session != nil && m.session.Meta.HasTitle()
 	reservedTitle := 0
 	if hasTitle {
 		reservedTitle = 32
@@ -1739,8 +1912,9 @@ func (m *AppModel) renderStatusLine() string {
 }
 
 func (m *AppModel) formatStatusDir(budget int) string {
-	if m.overlay == OverlayShell {
-		return compactPath(m.shellDir, budget)
+	tab := m.currentTab()
+	if tab.Kind == TabShell && tab.ShellDir != "" {
+		return compactPath(tab.ShellDir, budget)
 	}
 	if a := m.currentAgentConfig(); a != nil && a.Role == config.RoleResearch &&
 		m.session != nil && m.session.Meta.WorkDir != "" &&
@@ -1751,7 +1925,11 @@ func (m *AppModel) formatStatusDir(budget int) string {
 		if budget <= 0 || len([]rune(full)) <= budget {
 			return full
 		}
-		// Compacta preservando o final dos caminhos quando a largura é limitada.
+		// Compacta preservando o diretório ativo por inteiro quando couber junto de Y:.
+		rLen := len([]rune(rDisp))
+		if budget-rLen-5 >= 14 {
+			return fmt.Sprintf("%s | Y:%s", rDisp, compactPath(m.session.Meta.WorkDir, budget-rLen-5))
+		}
 		half := max(10, (budget-5)/2)
 		return fmt.Sprintf("%s | Y:%s", compactPath(m.session.Meta.ResearchDir, half), compactPath(m.session.Meta.WorkDir, half))
 	}

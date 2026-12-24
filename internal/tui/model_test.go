@@ -8,6 +8,7 @@ import (
 
 	"marshell/internal/agent"
 	"marshell/internal/config"
+	"marshell/internal/shell"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -248,6 +249,7 @@ func TestInteractiveAgentExecProcessAndRecord(t *testing.T) {
 func TestSmartAutoScrollPausesWhenScrolledUp(t *testing.T) {
 	m, _, _ := newTestAppModel(t)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 15})
+	chatTab := m.ensureChatTab()
 
 	var big strings.Builder
 	for i := 0; i < 60; i++ {
@@ -258,31 +260,31 @@ func TestSmartAutoScrollPausesWhenScrolledUp(t *testing.T) {
 	m.agentRunning = true
 	m.agentRunID = 2
 	m.agentTarget = "claude"
-	m.autoScroll = true
+	chatTab.AutoScroll = true
 
 	m.updateStreamingViewport()
-	if !m.viewport.AtBottom() {
+	if !chatTab.Viewport.AtBottom() {
 		t.Fatal("expected viewport at bottom initially")
 	}
 
 	// Usuário rola para cima: auto-scroll deve pausar.
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
-	if m.autoScroll {
+	if chatTab.AutoScroll {
 		t.Fatal("expected autoScroll paused after scrolling up")
 	}
-	savedOffset := m.viewport.YOffset
+	savedOffset := chatTab.Viewport.YOffset
 
 	// Novo chunk chega enquanto usuário lê página anterior.
 	m.agentBuf.WriteString("novo bloco\nmais uma linha\n")
 	m.updateStreamingViewport()
-	if m.viewport.YOffset != savedOffset {
-		t.Fatalf("expected YOffset preserved at %d while paused, got %d", savedOffset, m.viewport.YOffset)
+	if chatTab.Viewport.YOffset != savedOffset {
+		t.Fatalf("expected YOffset preserved at %d while paused, got %d", savedOffset, chatTab.Viewport.YOffset)
 	}
 
 	// Usuário volta ao fim com G: auto-scroll retoma.
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
-	if !m.autoScroll || !m.viewport.AtBottom() {
+	if !chatTab.AutoScroll || !chatTab.Viewport.AtBottom() {
 		t.Fatal("expected autoScroll resumed after pressing G")
 	}
 }
@@ -443,8 +445,8 @@ func TestCtrlPRealChdirShellAndCwdFile(t *testing.T) {
 		t.Fatalf("expected shell cmd, errMsg=%q", m.errMsg)
 	}
 	defer m.Cleanup()
-	if m.shellDir != targetDir {
-		t.Fatalf("expected :! shellDir %s, got %s", targetDir, m.shellDir)
+	if m.currentTab().Kind != TabShell || m.currentTab().ShellDir != targetDir {
+		t.Fatalf("expected :! TabShell in %s, got kind=%v dir=%s", targetDir, m.currentTab().Kind, m.currentTab().ShellDir)
 	}
 }
 
@@ -455,8 +457,8 @@ func TestPromptBoxHiddenUntilFirstInputAndSingleGreaterPrompt(t *testing.T) {
 	if m.showPromptBox() {
 		t.Fatal("expected prompt box hidden before first input")
 	}
-	if m.viewport.Height != 28 {
-		t.Fatalf("expected viewport height 28 without prompt box, got %d", m.viewport.Height)
+	if m.currentTab().Viewport.Height != 28 {
+		t.Fatalf("expected viewport height 28 without prompt box, got %d", m.currentTab().Viewport.Height)
 	}
 	initialView := m.View()
 	if strings.Contains(initialView, "Digite um prompt...") {
@@ -471,8 +473,8 @@ func TestPromptBoxHiddenUntilFirstInputAndSingleGreaterPrompt(t *testing.T) {
 	if !m.showPromptBox() || m.mode != ModeInsert {
 		t.Fatalf("expected prompt box visible in ModeInsert, mode=%v", m.mode)
 	}
-	if m.viewport.Height != 23 {
-		t.Fatalf("expected viewport height 23 with prompt box visible, got %d", m.viewport.Height)
+	if m.currentTab().Viewport.Height != 23 {
+		t.Fatalf("expected viewport height 23 with prompt box visible, got %d", m.currentTab().Viewport.Height)
 	}
 	promptRendered := m.promptIn.View()
 	if strings.Contains(promptRendered, "❯") {
@@ -560,5 +562,96 @@ func TestShellCommandSharesTerminalHistory(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "echo from-marshell\n") {
 		t.Fatalf("expected executed :! command persisted in terminal history, got:\n%s", string(data))
+	}
+}
+
+func TestNoDefaultHelpAndPersistentCommandSubPages(t *testing.T) {
+	m, _, _ := newTestAppModel(t)
+	defer m.Cleanup()
+
+	// 1. Sem help por padrão na inicialização.
+	initView := m.View()
+	if strings.Contains(initView, "Comandos determinísticos") || strings.Contains(initView, "Atalhos (NORMAL)") {
+		t.Fatalf("help must not be displayed by default:\n%s", initView)
+	}
+	if !strings.Contains(m.renderStatusLine(), "1/1 - [vazio]") {
+		t.Fatalf("expected initial sub-page badge '1/1 - [vazio]', got %q", m.renderStatusLine())
+	}
+
+	// 2. Executar :! transforma a tela ativa na sub-página do comando (1/1 - [cmd]).
+	_, cmd1 := m.executeCommand(":! echo ok-tab-1")
+	if cmd1 == nil {
+		t.Fatalf("expected cmd1, errMsg=%q", m.errMsg)
+	}
+	tab1 := m.currentTab()
+	if tab1.Kind != TabShell || tab1.ShellCmd != "echo ok-tab-1" {
+		t.Fatalf("expected active TabShell for echo ok-tab-1, got %+v", tab1)
+	}
+	if !strings.Contains(m.renderStatusLine(), "1/1 - [") || !strings.Contains(m.renderStatusLine(), "echo ok-tab-1") {
+		t.Fatalf("expected '1/1 - [..echo ok-tab-1]' in statusline, got %q", m.renderStatusLine())
+	}
+
+	// Voltar/pressionar Esc no modo NORMAL NÃO sai da tela do output nem volta para o help.
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.currentTab() != tab1 || m.currentTab().Kind != TabShell {
+		t.Fatalf("Esc in NORMAL must keep last command output active, got kind=%v", m.currentTab().Kind)
+	}
+
+	// Logs contínuos (como um servidor) vão crescendo páginas automaticamente.
+	var logBurst strings.Builder
+	for i := 0; i < 80; i++ {
+		logBurst.WriteString("DEBUG server request handled\n")
+	}
+	m.handleShellChunk(shellChunkMsg{
+		runID: tab1.ShellRunID,
+		chunk: shell.Chunk{Text: logBurst.String()},
+	})
+	if pi := ViewportPage(tab1.Viewport); pi.Total <= 1 || pi.Current != pi.Total {
+		t.Fatalf("expected growing pages with auto-scroll at last page, got %d/%d", pi.Current, pi.Total)
+	}
+
+	// 3. Ctrl+t abre nova tela vazia (2/2 - [vazio]) sem encerrar a sub-página 1.
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlT})
+	if len(m.tabs) != 2 || m.activeTab != 1 || m.currentTab().Kind != TabEmpty {
+		t.Fatalf("expected Ctrl+t to open empty tab 2/2, len=%d active=%d kind=%v", len(m.tabs), m.activeTab, m.currentTab().Kind)
+	}
+	if !strings.Contains(m.renderStatusLine(), "2/2 - [vazio]") {
+		t.Fatalf("expected '2/2 - [vazio]' in statusline, got %q", m.renderStatusLine())
+	}
+
+	// Novo comando na aba vazia 2 ocupa a aba 2 como 2/2 - [pwd].
+	_, cmd2 := m.executeCommand(":! pwd")
+	if cmd2 == nil {
+		t.Fatalf("expected cmd2, errMsg=%q", m.errMsg)
+	}
+	if len(m.tabs) != 2 || m.activeTab != 1 || m.currentTab().ShellCmd != "pwd" {
+		t.Fatalf("expected 2/2 - [pwd], len=%d active=%d cmd=%q", len(m.tabs), m.activeTab, m.currentTab().ShellCmd)
+	}
+
+	// 4. Navegação por Ctrl+1..Ctrl+9 (incluindo sequências CSI u e modifyOtherKeys).
+	type rawCSISeq []byte
+	m.Update(rawCSISeq("\x1b[49;5u")) // Ctrl+1 via CSI u
+	if m.activeTab != 0 || m.currentTab().ShellCmd != "echo ok-tab-1" {
+		t.Fatalf("expected CSI u Ctrl+1 to focus tab 1, active=%d cmd=%q", m.activeTab, m.currentTab().ShellCmd)
+	}
+	m.Update(rawCSISeq("\x1b[27;5;50~")) // Ctrl+2 via xterm modifyOtherKeys
+	if m.activeTab != 1 || m.currentTab().ShellCmd != "pwd" {
+		t.Fatalf("expected modifyOtherKeys Ctrl+2 to focus tab 2, active=%d cmd=%q", m.activeTab, m.currentTab().ShellCmd)
+	}
+
+	// 5. Ctrl+w fecha a sub-página atual; fechar a última deixa tela vazia 1/1 - [vazio].
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlW})
+	if len(m.tabs) != 1 || m.activeTab != 0 || m.currentTab().ShellCmd != "echo ok-tab-1" {
+		t.Fatalf("expected Ctrl+w to close tab 2 and return to tab 1, len=%d active=%d cmd=%q", len(m.tabs), m.activeTab, m.currentTab().ShellCmd)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlW})
+	if len(m.tabs) != 1 || m.currentTab().Kind != TabEmpty {
+		t.Fatalf("expected closing last tab to leave a clean empty tab, len=%d kind=%v", len(m.tabs), m.currentTab().Kind)
+	}
+
+	// 6. :help abre a ajuda explicitamente quando solicitado.
+	m.executeCommand(":help")
+	if m.currentTab().Kind != TabDoc || !strings.Contains(m.currentTab().RawContent, "marshell") {
+		t.Fatalf("expected :help to open help in TabDoc, kind=%v", m.currentTab().Kind)
 	}
 }

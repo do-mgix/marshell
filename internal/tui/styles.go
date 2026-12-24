@@ -9,6 +9,7 @@ type Styles struct {
 	ModeCommand    lipgloss.Style
 	ModeSearch     lipgloss.Style
 	ModeConfirm    lipgloss.Style
+	TabBadge       lipgloss.Style
 	AgentResearch  lipgloss.Style
 	AgentCode      lipgloss.Style
 	DirBadge       lipgloss.Style
@@ -58,6 +59,11 @@ func DefaultStyles() Styles {
 			Bold(true).
 			Background(lipgloss.Color("196")).
 			Foreground(lipgloss.Color("255")).
+			Padding(0, 1),
+		TabBadge: lipgloss.NewStyle().
+			Bold(true).
+			Background(lipgloss.Color("24")).
+			Foreground(lipgloss.Color("230")).
 			Padding(0, 1),
 		AgentResearch: lipgloss.NewStyle().
 			Bold(true).
