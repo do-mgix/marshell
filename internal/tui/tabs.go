@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"marshell/internal/agent"
 	"marshell/internal/shell"
 
 	"github.com/charmbracelet/bubbles/viewport"
@@ -42,6 +43,13 @@ type Tab struct {
 	ShellCancel   context.CancelFunc
 	ShellExitInfo string
 
+	// Estado de agente de pesquisa persistente rodando em segundo plano nesta sub-página
+	AgentProc           *agent.PersistentSession
+	AgentProcRunID      int
+	AgentProcName       string
+	AgentConversationID string
+	AgentBusy           bool
+
 	// Estado de documentos (:view / :help)
 	DocPath  string
 	DocRawMD string
@@ -67,6 +75,9 @@ func (t *Tab) displayName() string {
 		}
 		return "cmd"
 	case TabChat:
+		if strings.TrimSpace(t.AgentProcName) != "" {
+			return truncateRunes(t.AgentProcName, 24)
+		}
 		if strings.TrimSpace(t.Title) != "" {
 			return truncateRunes(t.Title, 24)
 		}
@@ -93,6 +104,12 @@ func formatTabBadge(idx, total int, tab *Tab, spinView string) string {
 		name = tab.displayName()
 		if tab.Kind == TabShell && tab.ShellRunning && spinView != "" {
 			runningPrefix = spinView + " "
+		} else if tab.Kind == TabChat && tab.AgentProc != nil && tab.AgentProc.Alive() {
+			if tab.AgentBusy && spinView != "" {
+				runningPrefix = spinView + " "
+			} else {
+				runningPrefix = "● "
+			}
 		}
 	}
 	return fmt.Sprintf("%d/%d - [%s%s]", idx+1, max(1, total), runningPrefix, name)

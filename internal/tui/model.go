@@ -87,6 +87,11 @@ type agentChunkMsg struct {
 	event agent.StreamEvent
 }
 
+type persistentAgentEventMsg struct {
+	runID int
+	event agent.PersistentEvent
+}
+
 type interactiveDoneMsg struct {
 	agentName string
 	dir       string
@@ -268,6 +273,12 @@ func (m *AppModel) Cleanup() {
 		m.agentRunning = false
 	}
 	for _, tab := range m.tabs {
+		if tab.AgentProc != nil {
+			tab.AgentProc.Close()
+			tab.AgentProc = nil
+			tab.AgentProcRunID = 0
+			tab.AgentBusy = false
+		}
 		if tab.ShellCancel != nil {
 			tab.ShellCancel()
 			tab.ShellCancel = nil
@@ -277,6 +288,7 @@ func (m *AppModel) Cleanup() {
 			tab.ShellRunning = false
 		}
 	}
+	m.agentRunning = false
 }
 
 func waitDrain[T any](ch <-chan T, timeout time.Duration) {
@@ -410,6 +422,36 @@ func (m *AppModel) findChatTab() (*Tab, int) {
 	return nil, -1
 }
 
+func (m *AppModel) findPersistentAgentTab(runID int) (*Tab, int) {
+	for i, tab := range m.tabs {
+		if tab.AgentProc != nil && tab.AgentProcRunID == runID {
+			return tab, i
+		}
+	}
+	return nil, -1
+}
+
+func (m *AppModel) closeTabAgentProc(tab *Tab) {
+	if tab == nil || tab.AgentProc == nil {
+		return
+	}
+	wasBusy := tab.AgentBusy
+	tab.AgentProc.Close()
+	tab.AgentProc = nil
+	tab.AgentProcRunID = 0
+	tab.AgentConversationID = ""
+	tab.AgentBusy = false
+	if wasBusy && m.agentCancel == nil {
+		m.agentRunning = false
+	}
+}
+
+func (m *AppModel) closeAllAgentProcs() {
+	for _, tab := range m.tabs {
+		m.closeTabAgentProc(tab)
+	}
+}
+
 func (m *AppModel) ensureChatTab() *Tab {
 	if tab, idx := m.findChatTab(); tab != nil {
 		m.activeTab = idx
@@ -486,6 +528,9 @@ func (m *AppModel) openEmptyTab() {
 
 func (m *AppModel) closeCurrentTab() {
 	tab := m.currentTab()
+	if tab.AgentProc != nil {
+		m.closeTabAgentProc(tab)
+	}
 	if tab.ShellCancel != nil {
 		tab.ShellCancel()
 		tab.ShellCancel = nil
@@ -547,6 +592,9 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case agentChunkMsg:
 		return m.handleAgentChunk(msg)
+
+	case persistentAgentEventMsg:
+		return m.handlePersistentAgentEvent(msg)
 
 	case interactiveDoneMsg:
 		return m.handleInteractiveDone(msg)
@@ -619,6 +667,16 @@ func (m *AppModel) handleCtrlC() (tea.Model, tea.Cmd) {
 		m.agentCancel = nil
 		m.statusMsg = fmt.Sprintf("Cancelando execução de %s...", m.agentTarget)
 		return m, nil
+	}
+	if m.agentRunning {
+		for _, tab := range m.tabs {
+			if tab.AgentProc != nil && tab.AgentBusy {
+				name := tab.AgentProcName
+				m.closeTabAgentProc(tab)
+				m.statusMsg = fmt.Sprintf("Pesquisa %s cancelada via Ctrl+c (próximo prompt abre nova conversa).", name)
+				return m, nil
+			}
+		}
 	}
 	m.Cleanup()
 	return m, tea.Quit
@@ -1540,6 +1598,82 @@ func (m *AppModel) startAgentPrompt(agentName, prompt, specFile string) (tea.Mod
 		})
 	}
 
+	// Modo pesquisa persistente em segundo plano: mantém um único processo vivo na aba
+	// durante toda a conversa até a aba ser fechada (Ctrl+w), :reset ou Ctrl+c total.
+	if specFile == "" && runner.SupportsPersistent() {
+		chatTab := m.ensureChatTab()
+		if chatTab.AgentProc != nil && chatTab.AgentProc.Alive() && chatTab.AgentProcName == agentName {
+			if err := chatTab.AgentProc.SendPrompt(prompt); err == nil {
+				chatTab.AgentBusy = true
+				m.agentRunning = true
+				m.agentTarget = agentName
+				m.agentRunDir = runDir
+				m.agentBuf.Reset()
+				m.agentErr = nil
+				m.streamRendered = ""
+				m.streamLastRender = time.Time{}
+				chatTab.AutoScroll = true
+				m.historyWidth = 0
+				m.relayout()
+				m.refreshChatTab(false)
+				m.statusMsg = fmt.Sprintf("Enviado para %s (mesma conversa em segundo plano — Ctrl+w encerra)...", agentName)
+				return m, m.spin.Tick
+			}
+			// Processo morreu inesperadamente: fecha e reinicia abaixo.
+			m.closeTabAgentProc(chatTab)
+		} else if chatTab.AgentProc != nil {
+			m.closeTabAgentProc(chatTab)
+		}
+
+		proc, err := runner.StartPersistent(req)
+		if err != nil {
+			_ = m.sessions.AppendMessage(m.session, session.Message{
+				Role:    session.RoleSystem,
+				Agent:   agentName,
+				Dir:     runDir,
+				Content: fmt.Sprintf("Falha ao iniciar agente persistente `%s`: %v", agentName, err),
+			})
+			m.historyWidth = 0
+			m.refreshChatTab(false)
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		if err := proc.SendPrompt(prompt); err != nil {
+			proc.Close()
+			_ = m.sessions.AppendMessage(m.session, session.Message{
+				Role:    session.RoleSystem,
+				Agent:   agentName,
+				Dir:     runDir,
+				Content: fmt.Sprintf("Falha ao enviar prompt para `%s`: %v", agentName, err),
+			})
+			m.historyWidth = 0
+			m.refreshChatTab(false)
+			m.errMsg = err.Error()
+			return m, nil
+		}
+
+		m.agentRunID++
+		runID := m.agentRunID
+		chatTab.AgentProc = proc
+		chatTab.AgentProcRunID = runID
+		chatTab.AgentProcName = agentName
+		chatTab.Title = agentName
+		chatTab.AgentBusy = true
+		m.agentRunning = true
+		m.agentTarget = agentName
+		m.agentRunDir = runDir
+		m.agentBuf.Reset()
+		m.agentErr = nil
+		m.streamRendered = ""
+		m.streamLastRender = time.Time{}
+		chatTab.AutoScroll = true
+		m.historyWidth = 0
+		m.relayout()
+		m.refreshChatTab(false)
+		m.statusMsg = fmt.Sprintf("Iniciado %s em segundo plano (Ctrl+w encerra)...", agentName)
+		return m, tea.Batch(waitPersistentAgentEvent(runID, proc.Events()), m.spin.Tick)
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	ch, err := runner.RunStream(ctx, req)
 	if err != nil {
@@ -1610,6 +1744,132 @@ func waitAgentChunk(runID int, ch <-chan agent.StreamEvent) tea.Cmd {
 		}
 		return agentChunkMsg{runID: runID, event: ev}
 	}
+}
+
+func waitPersistentAgentEvent(runID int, ch <-chan agent.PersistentEvent) tea.Cmd {
+	return func() tea.Msg {
+		ev, ok := <-ch
+		if !ok {
+			return persistentAgentEventMsg{runID: runID, event: agent.PersistentEvent{Type: agent.PersistentEventExit}}
+		}
+		return persistentAgentEventMsg{runID: runID, event: ev}
+	}
+}
+
+func (m *AppModel) handlePersistentAgentEvent(msg persistentAgentEventMsg) (tea.Model, tea.Cmd) {
+	tab, idx := m.findPersistentAgentTab(msg.runID)
+	if tab == nil || tab.AgentProc == nil {
+		return m, nil
+	}
+
+	switch msg.event.Type {
+	case agent.PersistentEventInit:
+		if msg.event.ConversationID != "" {
+			tab.AgentConversationID = msg.event.ConversationID
+		}
+		return m, waitPersistentAgentEvent(msg.runID, tab.AgentProc.Events())
+
+	case agent.PersistentEventChunk:
+		if msg.event.Text != "" {
+			m.agentBuf.WriteString(msg.event.Text)
+			m.updateStreamingViewport()
+		}
+		return m, waitPersistentAgentEvent(msg.runID, tab.AgentProc.Events())
+
+	case agent.PersistentEventErr:
+		m.agentErr = msg.event.Err
+		return m, waitPersistentAgentEvent(msg.runID, tab.AgentProc.Events())
+
+	case agent.PersistentEventTurnDone:
+		tab.AgentBusy = false
+		m.agentRunning = false
+		if msg.event.ConversationID != "" {
+			tab.AgentConversationID = msg.event.ConversationID
+		}
+
+		reply := strings.TrimSpace(m.agentBuf.String())
+		if reply == "" && strings.TrimSpace(msg.event.FullResponse) != "" {
+			reply = strings.TrimSpace(msg.event.FullResponse)
+		}
+		runErr := m.agentErr
+		m.agentErr = nil
+		if runErr != nil {
+			if reply != "" {
+				reply += "\n\n"
+			}
+			reply += fmt.Sprintf("> **Aviso:** erro no turno: `%v`", runErr)
+			m.errMsg = runErr.Error()
+		} else {
+			m.errMsg = ""
+			if idx == m.activeTab {
+				m.statusMsg = fmt.Sprintf("%s concluiu (ativo em segundo plano — Ctrl+w encerra).", tab.AgentProcName)
+			}
+		}
+		if reply == "" {
+			reply = "_(agente encerrou o turno sem saída)_"
+		}
+
+		_ = m.sessions.AppendMessage(m.session, session.Message{
+			Role:    session.RoleAgent,
+			Agent:   tab.AgentProcName,
+			Dir:     tab.AgentProc.Dir(),
+			Content: reply,
+		})
+		m.agentBuf.Reset()
+		m.historyWidth = 0
+		m.refreshChatTab(false)
+
+		// Verificação segura de troca de work_dir sugerida pelo agente.
+		if suggested, ok := agent.DetectWorkDirSuggestion(reply); ok {
+			isResearch := false
+			if ac, found := m.cfg.FindAgent(tab.AgentProcName); found && ac.Role == config.RoleResearch {
+				isResearch = true
+			}
+			cleanCur := filepath.Clean(m.session.Meta.WorkDir)
+			cleanSug := filepath.Clean(suggested)
+			if cleanSug != cleanCur && (isResearch || agent.NeedsWorkDirConfirm(cleanCur, cleanSug)) {
+				m.pendingWorkDir = cleanSug
+				m.mode = ModeConfirmDir
+			}
+		}
+		// Mantém o processo vivo em segundo plano escutando os próximos turnos.
+		return m, waitPersistentAgentEvent(msg.runID, tab.AgentProc.Events())
+
+	case agent.PersistentEventExit:
+		wasBusy := tab.AgentBusy
+		agentName := tab.AgentProcName
+		dir := tab.AgentProc.Dir()
+		tab.AgentProc = nil
+		tab.AgentProcRunID = 0
+		tab.AgentConversationID = ""
+		tab.AgentBusy = false
+		if wasBusy {
+			m.agentRunning = false
+			reply := strings.TrimSpace(m.agentBuf.String())
+			if msg.event.Err != nil {
+				if reply != "" {
+					reply += "\n\n"
+				}
+				reply += fmt.Sprintf("> **Aviso:** processo encerrado: `%v`", msg.event.Err)
+				m.errMsg = msg.event.Err.Error()
+			}
+			if reply != "" {
+				_ = m.sessions.AppendMessage(m.session, session.Message{
+					Role:    session.RoleAgent,
+					Agent:   agentName,
+					Dir:     dir,
+					Content: reply,
+				})
+			}
+			m.agentBuf.Reset()
+			m.historyWidth = 0
+			m.refreshChatTab(false)
+		} else if msg.event.Err != nil {
+			m.errMsg = msg.event.Err.Error()
+		}
+		return m, nil
+	}
+	return m, waitPersistentAgentEvent(msg.runID, tab.AgentProc.Events())
 }
 
 func (m *AppModel) handleAgentChunk(msg agentChunkMsg) (tea.Model, tea.Cmd) {
@@ -1697,6 +1957,7 @@ func (m *AppModel) handleReset() (tea.Model, tea.Cmd) {
 	// Para agentes agy (ou sem context_path próprio), rotaciona o session_id e arquiva
 	// o JSONL anterior em vez de tocar em pastas globais como ~/.gemini.
 	if isAgyAgent(ac) {
+		m.closeAllAgentProcs()
 		oldID := m.session.Meta.ID
 		archived, fresh, err := m.sessions.RotateSession(m.session)
 		if err != nil {
@@ -1754,6 +2015,7 @@ func (m *AppModel) handleReset() (tea.Model, tea.Cmd) {
 func (m *AppModel) handleSessionCommand(cmd Command) (tea.Model, tea.Cmd) {
 	switch cmd.SessionAction {
 	case "new":
+		m.closeAllAgentProcs()
 		s, err := m.sessions.NewNamed(cmd.SessionName, m.session.Meta.ResearchDir, m.session.Meta.WorkDir, m.activeAgentName())
 		if err != nil {
 			m.errMsg = err.Error()
@@ -1798,6 +2060,7 @@ func (m *AppModel) loadSessionByID(id string) (tea.Model, tea.Cmd) {
 		m.errMsg = err.Error()
 		return m, nil
 	}
+	m.closeAllAgentProcs()
 	m.session = s
 	m.promptRevealed = len(s.Messages) > 0
 	if s.Meta.WorkDir != "" {
@@ -2041,7 +2304,7 @@ func (m *AppModel) renderStatusLine() string {
 
 	tab := m.currentTab()
 	spinView := ""
-	if tab.Kind == TabShell && tab.ShellRunning {
+	if (tab.Kind == TabShell && tab.ShellRunning) || (tab.Kind == TabChat && tab.AgentBusy) {
 		spinView = m.spin.View()
 	}
 	tabBadge := m.styles.TabBadge.Render(formatTabBadge(m.activeTab, len(m.tabs), tab, spinView))

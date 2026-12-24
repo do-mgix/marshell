@@ -767,3 +767,131 @@ func TestInsertCmdAndAgentCycleWithAltW(t *testing.T) {
 		t.Fatalf("expected TabChat with recorded prompt, kind=%v msgs=%d", m.currentTab().Kind, len(m.session.Messages))
 	}
 }
+
+func TestPersistentResearchAgentLivesInBackgroundUntilCtrlWOrCleanup(t *testing.T) {
+	tmp := t.TempDir()
+	researchDir := filepath.Join(tmp, "docs")
+	workDir := filepath.Join(tmp, "work")
+	_ = os.MkdirAll(researchDir, 0o755)
+	_ = os.MkdirAll(workDir, 0o755)
+
+	script := `
+printf '{"event":"init","conversation_id":"conv-bg-99"}\n'
+turn=0
+while IFS= read -r line; do
+  turn=$((turn + 1))
+  printf '{"event":"step_update","step_update":{"conversation_id":"conv-bg-99","state":"ACTIVE","step_type":"agent_response","text_delta":"resp-%d"}}\n' "$turn"
+  printf '{"event":"result","result":{"conversation_id":"conv-bg-99","status":"SUCCESS","response":"resp-%d"}}\n' "$turn"
+done
+`
+	cfg := &config.Config{
+		ResearchDir:  researchDir,
+		DefaultAgent: "research",
+		SubmitKey:    "enter",
+		SessionsDir:  filepath.Join(tmp, "sessions"),
+		Agents: []config.AgentConfig{
+			{
+				Name:    "research",
+				Role:    config.RoleResearch,
+				Mode:    config.ModeStream,
+				Type:    "cli",
+				Command: "sh",
+				Args:    []string{"-c", script, "--input-format", "stream-json"},
+			},
+		},
+	}
+
+	if origWD, err := os.Getwd(); err == nil {
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+	}
+	m, err := NewAppModel(cfg, workDir)
+	if err != nil {
+		t.Fatalf("NewAppModel error: %v", err)
+	}
+	m.SetShellHistoryPath(filepath.Join(tmp, ".bash_history"))
+	m.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
+	defer m.Cleanup()
+
+	drainUntilTurnDone := func(runID int, ch <-chan agent.PersistentEvent) {
+		t.Helper()
+		for ev := range ch {
+			m.handlePersistentAgentEvent(persistentAgentEventMsg{runID: runID, event: ev})
+			if ev.Type == agent.PersistentEventTurnDone {
+				return
+			}
+		}
+		t.Fatal("channel closed before PersistentEventTurnDone")
+	}
+
+	// 1. Envia primeiro prompt de pesquisa: inicia processo persistente em segundo plano.
+	_, cmd1 := m.startAgentPrompt("research", "primeira duvida", "")
+	if cmd1 == nil {
+		t.Fatalf("expected non-nil cmd on turn 1, errMsg=%q", m.errMsg)
+	}
+	chatTab := m.currentTab()
+	if chatTab.Kind != TabChat || chatTab.AgentProc == nil || !chatTab.AgentProc.Alive() {
+		t.Fatalf("expected alive persistent AgentProc on chatTab, got %+v", chatTab)
+	}
+	proc1 := chatTab.AgentProc
+	runID1 := chatTab.AgentProcRunID
+	drainUntilTurnDone(runID1, proc1.Events())
+
+	// Após responder, o processo continua vivo em segundo plano (indicador ● research).
+	if !proc1.Alive() || chatTab.AgentBusy {
+		t.Fatalf("expected AgentProc alive and idle after turn 1, alive=%v busy=%v", proc1.Alive(), chatTab.AgentBusy)
+	}
+	if !strings.Contains(m.renderStatusLine(), "● research") {
+		t.Fatalf("expected '● research' indicator in statusline, got %q", m.renderStatusLine())
+	}
+
+	// 2. Abre outra aba (Ctrl+t) e roda um comando: pesquisa continua viva em segundo plano na aba 1.
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlT})
+	_, shellCmd := m.executeShellInput("echo paralelo")
+	if shellCmd == nil {
+		t.Fatalf("expected shell cmd on tab 2, errMsg=%q", m.errMsg)
+	}
+	if !proc1.Alive() {
+		t.Fatal("expected research AgentProc still alive in background while using tab 2")
+	}
+
+	// 3. Envia segundo prompt para research: reutiliza o MESMO processo/conversa (sem reiniciar!).
+	_, cmd2 := m.startAgentPrompt("research", "segunda duvida na mesma conversa", "")
+	if cmd2 == nil {
+		t.Fatalf("expected non-nil cmd on turn 2, errMsg=%q", m.errMsg)
+	}
+	if m.currentTab() != chatTab || chatTab.AgentProc != proc1 || chatTab.AgentProcRunID != runID1 {
+		t.Fatal("expected turn 2 to reuse the exact same persistent AgentProc and tab")
+	}
+	drainUntilTurnDone(runID1, proc1.Events())
+	lastMsg := m.session.Messages[len(m.session.Messages)-1]
+	if lastMsg.Content != "resp-2" {
+		t.Fatalf("expected turn 2 reply 'resp-2' from same process, got %q", lastMsg.Content)
+	}
+	if !proc1.Alive() {
+		t.Fatal("expected AgentProc still alive after turn 2")
+	}
+
+	// 4. Fechar a aba de pesquisa com Ctrl+w encerra o processo persistente.
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlW})
+	if proc1.Alive() {
+		t.Fatal("expected Ctrl+w on research tab to close persistent AgentProc")
+	}
+
+	// 5. Novo prompt abre novo processo; Ctrl+c ocioso faz encerramento total (Cleanup + Quit).
+	_, cmd3 := m.startAgentPrompt("research", "nova pesquisa", "")
+	if cmd3 == nil {
+		t.Fatalf("expected non-nil cmd on turn 3, errMsg=%q", m.errMsg)
+	}
+	proc2 := m.currentTab().AgentProc
+	drainUntilTurnDone(m.currentTab().AgentProcRunID, proc2.Events())
+	if !proc2.Alive() {
+		t.Fatal("expected proc2 alive before Ctrl+c")
+	}
+	_, quitCmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if quitCmd == nil {
+		t.Fatal("expected tea.Quit on idle Ctrl+c")
+	}
+	if proc2.Alive() {
+		t.Fatal("expected Ctrl+c total to close persistent AgentProc")
+	}
+}

@@ -120,9 +120,9 @@ args = ["-i", "{{prompt}}"]
 ## Fluxo de Trabalho Completo
 
 1. **Pesquisar e planejar em `~/.marshell/docs` (`research`):**
-   - Inicie o `marshell` (agente padrão `research`, salvando seus `.md` em `~/.marshell/docs` protegido pelo `GEMINI.md`, enquanto a statusline exibe o caminho real do projeto atual).
-   - Pressione `i` para entrar em `INSERT`, envie seu prompt em streaming e gere um plano/spec (ex: `~/.marshell/docs/plano-auth.md`).
-   - Use `:view` (picker fuzzy) ou `:view plano-auth.md` para ler o `.md` paginado no viewport.
+   - Pressione `Alt+w` para entrar no modo `AGENT`, pressione `i` (`INSERT - AGENT`) e envie seu prompt.
+   - O agente `research` roda em **segundo plano persistente** (`agy --input-format stream-json --output-format stream-json`), mantendo a mesma conversa/contexto ativa (indicada por `● research` na sub-página) para múltiplos turnos enquanto você navega entre outras abas ou executa comandos shell — sendo encerrado apenas ao fechar sua aba (`Ctrl+w`), rodar `:reset` ou sair com `Ctrl+c` total.
+   - Use `:view` (picker fuzzy) ou `:view plano-auth.md` para ler o `.md` paginado em uma sub-página.
 2. **Selecionar o projeto alvo (Dir Y):**
    - Pressione `Ctrl+p` (ou `:dir`) para abrir o picker Telescope e trocar `work_dir` instantaneamente.
    - Se o agente de pesquisa sugerir `MARSHELL_SUGGEST_DIR: /caminho/do/projeto`, confirme com `y` ou recuse com `n`.
@@ -159,7 +159,7 @@ Exibida na barra inferior em qualquer modo (incluindo o modo `CMD`/`AGENT`, a su
 | `Alt+w` | Cicla entre modo `CMD` (`NORMAL/INSERT - CMD`) e `AGENT` (`NORMAL/INSERT - AGENT`) |
 | `Alt+1`..`Alt+9` | Alterna entre sub-páginas abertas (`1/1 - [cmd]`) |
 | `Ctrl+t` | Abre uma nova sub-página vazia |
-| `Ctrl+w` | Fecha a sub-página atual (encerra o comando dela se estiver rodando) |
+| `Ctrl+w` | Fecha a sub-página atual (encerra o comando ou o agente de pesquisa em segundo plano dela) |
 | `i` | Entra em `INSERT - CMD` ou `INSERT - AGENT` (`Esc` volta; `↑`/`↓` navega histórico do terminal em `CMD`) |
 | `:` | Entra em `COMMAND` (comandos determinísticos da TUI) |
 | `Ctrl+p` | Abre o picker fuzzy Telescope de diretórios (`:dir`) |

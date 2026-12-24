@@ -57,11 +57,13 @@ type RunRequest struct {
 	SessionID   string
 }
 
-// AgentRunner abstrai qualquer subagente (CLI em streaming ou interativo com TTY).
+// AgentRunner abstrai qualquer subagente (CLI em streaming, persistente em segundo plano ou interativo com TTY).
 type AgentRunner interface {
 	Name() string
 	Role() Role
 	Mode() Mode
+	SupportsPersistent() bool
+	StartPersistent(req RunRequest) (*PersistentSession, error)
 	RunStream(ctx context.Context, req RunRequest) (<-chan StreamEvent, error)
 	BuildInteractiveCmd(req RunRequest) (*exec.Cmd, error)
 }
