@@ -1,0 +1,292 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+)
+
+const (
+	RoleResearch = "research"
+	RoleCode     = "code"
+)
+
+// ExampleConfigTOML é o conteúdo padrão usado para criar ~/.config/marshell/config.toml
+// automaticamente caso o arquivo ainda não exista.
+const ExampleConfigTOML = `# Configuração do marshell
+research_dir = "~/pesquisa"
+submit_key = "enter"
+default_agent = "research"
+
+favorite_dirs = [
+  "~/pesquisa",
+  "~/projetos",
+]
+
+[[agents]]
+name = "research"
+role = "research"
+type = "cli"
+description = "Agente de pesquisa e planejamento em Markdown (Dir X)"
+command = "gemini"
+args = ["-p", "{{prompt}}"]
+context_path = "~/.local/share/marshell/contexts/research.md"
+
+[[agents]]
+name = "claude"
+role = "code"
+type = "cli"
+description = "Subagente de execução de código via Claude CLI (Dir Y)"
+command = "claude"
+args = ["-p", "{{prompt}}"]
+context_path = "~/.local/share/marshell/contexts/claude.md"
+
+[[agents]]
+name = "gemini"
+role = "code"
+type = "cli"
+description = "Subagente de execução de código via Gemini CLI (Dir Y)"
+command = "gemini"
+args = ["-p", "{{prompt}}"]
+context_path = "~/.local/share/marshell/contexts/gemini.md"
+
+[[agents]]
+name = "agy"
+role = "code"
+type = "cli"
+description = "Subagente de execução de código via Antigravity CLI (Dir Y)"
+command = "agy"
+args = ["{{prompt}}"]
+context_path = "~/.local/share/marshell/contexts/agy.md"
+`
+
+type AgentConfig struct {
+	Name        string   `toml:"name"`
+	Role        string   `toml:"role"`
+	Type        string   `toml:"type"`
+	Description string   `toml:"description"`
+	Command     string   `toml:"command"`
+	Args        []string `toml:"args"`
+	ContextPath string   `toml:"context_path"`
+}
+
+type Config struct {
+	ResearchDir    string        `toml:"research_dir"`
+	DefaultWorkDir string        `toml:"default_work_dir"`
+	DefaultAgent   string        `toml:"default_agent"`
+	SubmitKey      string        `toml:"submit_key"`
+	SessionsDir    string        `toml:"sessions_dir"`
+	FavoriteDirs   []string      `toml:"favorite_dirs"`
+	Agents         []AgentConfig `toml:"agents"`
+	ConfigPath     string        `toml:"-"`
+}
+
+// DefaultConfigPath retorna o caminho padrão do arquivo de configuração (~/.config/marshell/config.toml).
+func DefaultConfigPath() string {
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		return filepath.Join(xdg, "marshell", "config.toml")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "config.toml"
+	}
+	return filepath.Join(home, ".config", "marshell", "config.toml")
+}
+
+// DefaultDataDir retorna o diretório padrão de dados locais (~/.local/share/marshell).
+func DefaultDataDir() string {
+	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
+		return filepath.Join(xdg, "marshell")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".marshell"
+	}
+	return filepath.Join(home, ".local", "share", "marshell")
+}
+
+// ExpandPath expande o prefixo ~ para o diretório home do usuário e normaliza o caminho.
+func ExpandPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return filepath.Clean(p)
+}
+
+// EnsureDefaultConfigFile cria ~/.config/marshell/config.toml com a configuração de exemplo
+// caso ainda não exista. Retorna true se o arquivo foi criado agora.
+func EnsureDefaultConfigFile(path string) (bool, error) {
+	if path == "" {
+		path = DefaultConfigPath()
+	}
+	if _, err := os.Stat(path); err == nil {
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return false, fmt.Errorf("criar diretório de configuração: %w", err)
+	}
+	if err := os.WriteFile(path, []byte(ExampleConfigTOML), 0o644); err != nil {
+		return false, fmt.Errorf("gravar configuração padrão: %w", err)
+	}
+	return true, nil
+}
+
+// Load carrega o arquivo TOML em path (ou no caminho padrão, criando-o se não existir).
+func Load(path string) (*Config, error) {
+	useDefault := false
+	if path == "" {
+		path = DefaultConfigPath()
+		useDefault = true
+	} else {
+		path = ExpandPath(path)
+	}
+
+	if useDefault {
+		if _, err := EnsureDefaultConfigFile(path); err != nil {
+			return nil, err
+		}
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("ler configuração %s: %w", path, err)
+	}
+
+	cfg := &Config{ConfigPath: path}
+	if _, err := toml.Decode(string(data), cfg); err != nil {
+		return nil, fmt.Errorf("interpretar TOML %s: %w", path, err)
+	}
+
+	if err := cfg.normalizeAndValidate(); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func (c *Config) normalizeAndValidate() error {
+	if strings.TrimSpace(c.ResearchDir) == "" {
+		c.ResearchDir = "~/pesquisa"
+	}
+	c.ResearchDir = ExpandPath(c.ResearchDir)
+
+	if strings.TrimSpace(c.DefaultWorkDir) != "" {
+		c.DefaultWorkDir = ExpandPath(c.DefaultWorkDir)
+	}
+
+	if strings.TrimSpace(c.SessionsDir) == "" {
+		c.SessionsDir = filepath.Join(DefaultDataDir(), "sessions")
+	} else {
+		c.SessionsDir = ExpandPath(c.SessionsDir)
+	}
+
+	c.SubmitKey = strings.ToLower(strings.TrimSpace(c.SubmitKey))
+	if c.SubmitKey == "" {
+		c.SubmitKey = "enter"
+	}
+	switch c.SubmitKey {
+	case "enter", "ctrl+s", "ctrl+enter":
+	default:
+		return fmt.Errorf("submit_key inválida %q (use enter, ctrl+s ou ctrl+enter)", c.SubmitKey)
+	}
+
+	expandedFavs := make([]string, 0, len(c.FavoriteDirs))
+	seenFavs := make(map[string]struct{}, len(c.FavoriteDirs))
+	for _, d := range c.FavoriteDirs {
+		ed := ExpandPath(d)
+		if ed == "" {
+			continue
+		}
+		if _, ok := seenFavs[ed]; ok {
+			continue
+		}
+		seenFavs[ed] = struct{}{}
+		expandedFavs = append(expandedFavs, ed)
+	}
+	c.FavoriteDirs = expandedFavs
+
+	if len(c.Agents) == 0 {
+		return errors.New("nenhum agente configurado em [[agents]]")
+	}
+
+	seenAgents := make(map[string]struct{}, len(c.Agents))
+	for i := range c.Agents {
+		a := &c.Agents[i]
+		a.Name = strings.TrimSpace(a.Name)
+		if a.Name == "" {
+			return fmt.Errorf("agente #%d sem nome", i+1)
+		}
+		if _, dup := seenAgents[a.Name]; dup {
+			return fmt.Errorf("agente duplicado: %q", a.Name)
+		}
+		seenAgents[a.Name] = struct{}{}
+
+		a.Role = strings.ToLower(strings.TrimSpace(a.Role))
+		if a.Role == "" {
+			a.Role = RoleCode
+		}
+		if a.Role != RoleResearch && a.Role != RoleCode {
+			return fmt.Errorf("agente %q possui role inválido %q (use research ou code)", a.Name, a.Role)
+		}
+
+		a.Type = strings.ToLower(strings.TrimSpace(a.Type))
+		if a.Type == "" {
+			a.Type = "cli"
+		}
+		if a.Type != "cli" {
+			return fmt.Errorf("agente %q possui type não suportado %q (use cli)", a.Name, a.Type)
+		}
+
+		a.Command = strings.TrimSpace(a.Command)
+		if a.Command == "" {
+			return fmt.Errorf("agente %q sem command configurado", a.Name)
+		}
+
+		if strings.TrimSpace(a.ContextPath) != "" {
+			a.ContextPath = ExpandPath(a.ContextPath)
+		}
+	}
+
+	if c.DefaultAgent == "" {
+		c.DefaultAgent = c.Agents[0].Name
+	} else if _, ok := c.FindAgent(c.DefaultAgent); !ok {
+		return fmt.Errorf("default_agent %q não encontrado em [[agents]]", c.DefaultAgent)
+	}
+
+	return nil
+}
+
+// FindAgent busca um agente pelo nome.
+func (c *Config) FindAgent(name string) (*AgentConfig, bool) {
+	for i := range c.Agents {
+		if c.Agents[i].Name == name {
+			return &c.Agents[i], true
+		}
+	}
+	return nil, false
+}
+
+// DefaultAgentConfig retorna o agente padrão configurado.
+func (c *Config) DefaultAgentConfig() *AgentConfig {
+	if a, ok := c.FindAgent(c.DefaultAgent); ok {
+		return a
+	}
+	if len(c.Agents) > 0 {
+		return &c.Agents[0]
+	}
+	return nil
+}

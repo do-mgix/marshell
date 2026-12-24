@@ -1,0 +1,157 @@
+package tui
+
+import "testing"
+
+func TestParseCommandValid(t *testing.T) {
+	tests := []struct {
+		input string
+		check func(t *testing.T, cmd Command)
+	}{
+		{
+			input: ":! ls -la | grep .go",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdShell || cmd.ShellCmd != "ls -la | grep .go" {
+					t.Fatalf("unexpected shell cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: "!git status --short",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdShell || cmd.ShellCmd != "git status --short" {
+					t.Fatalf("unexpected shell cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: ":dir",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdDir || cmd.DirPath != "" {
+					t.Fatalf("unexpected dir cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: `:dir "~/meu projeto"`,
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdDir || cmd.DirPath != "~/meu projeto" {
+					t.Fatalf("unexpected dir cmd with path: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: ":agent",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdAgent || cmd.AgentName != "" {
+					t.Fatalf("unexpected agent cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: ":agent claude",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdAgent || cmd.AgentName != "claude" {
+					t.Fatalf("unexpected agent cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: ":dispatch claude",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdDispatch || cmd.AgentName != "claude" || cmd.FilePath != "" {
+					t.Fatalf("unexpected dispatch cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: `:dispatch gemini "specs/plano v1.md"`,
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdDispatch || cmd.AgentName != "gemini" || cmd.FilePath != "specs/plano v1.md" {
+					t.Fatalf("unexpected dispatch cmd with file: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: ":reset",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdReset {
+					t.Fatalf("unexpected reset cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: ":session",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdSession || cmd.SessionAction != "list" {
+					t.Fatalf("unexpected session default cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: ":session new",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdSession || cmd.SessionAction != "new" {
+					t.Fatalf("unexpected session new cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: ":session load sess-123",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdSession || cmd.SessionAction != "load" || cmd.SessionID != "sess-123" {
+					t.Fatalf("unexpected session load cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: ":q",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdQuit {
+					t.Fatalf("unexpected quit cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: ":quit",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdQuit {
+					t.Fatalf("unexpected quit cmd: %+v", cmd)
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.input, func(t *testing.T) {
+			cmd, err := ParseCommand(tc.input)
+			if err != nil {
+				t.Fatalf("ParseCommand(%q) returned unexpected error: %v", tc.input, err)
+			}
+			tc.check(t, cmd)
+		})
+	}
+}
+
+func TestParseCommandErrors(t *testing.T) {
+	badInputs := []string{
+		"",
+		":",
+		":!",
+		":!   ",
+		":dispatch",
+		":session load",
+		":session foo",
+		":reset extra",
+		":agent a b",
+		`:dir "unterminated`,
+		":desconhecido",
+	}
+
+	for _, in := range badInputs {
+		t.Run(in, func(t *testing.T) {
+			if _, err := ParseCommand(in); err == nil {
+				t.Fatalf("expected error for %q, got nil", in)
+			}
+		})
+	}
+}

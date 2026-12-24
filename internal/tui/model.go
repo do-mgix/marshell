@@ -1,0 +1,1396 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"marshell/internal/agent"
+	"marshell/internal/config"
+	"marshell/internal/session"
+	"marshell/internal/shell"
+
+	"github.com/charmbracelet/bubbles/textarea"
+	"github.com/charmbracelet/bubbles/textinput"
+	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+)
+
+type Mode int
+
+const (
+	ModeNormal Mode = iota
+	ModeInsert
+	ModeCommand
+	ModeSearch
+	ModeConfirmDir
+)
+
+func (m Mode) String() string {
+	switch m {
+	case ModeNormal:
+		return "NORMAL"
+	case ModeInsert:
+		return "INSERT"
+	case ModeCommand:
+		return "COMMAND"
+	case ModeSearch:
+		return "SEARCH"
+	case ModeConfirmDir:
+		return "CONFIRM"
+	default:
+		return "NORMAL"
+	}
+}
+
+type OverlayKind int
+
+const (
+	OverlayNone OverlayKind = iota
+	OverlayShell
+	OverlayDirPicker
+	OverlayAgentPicker
+	OverlayDispatchPicker
+	OverlayViewPicker
+	OverlaySessionPicker
+)
+
+type shellChunkMsg struct {
+	runID int
+	chunk shell.Chunk
+}
+
+type agentChunkMsg struct {
+	runID int
+	chunk agent.StreamChunk
+}
+
+type AppModel struct {
+	cfg        *config.Config
+	styles     Styles
+	sessions   *session.Manager
+	session    *session.Session
+	dirHistory *session.DirHistory
+	runners    map[string]agent.AgentRunner
+	shellExec  *shell.Executor
+
+	mode    Mode
+	overlay OverlayKind
+
+	viewport  viewport.Model
+	shellView viewport.Model
+	promptIn  textarea.Model
+	cmdIn     textinput.Model
+	picker    PickerModel
+	md        *MarkdownRenderer
+
+	width  int
+	height int
+	ready  bool
+
+	// Estado do viewport principal
+	autoScroll      bool
+	rawMainContent  string
+	renderedHistory string
+	historyWidth    int
+	viewDocPath     string
+	viewDocRawMD    string
+
+	// Estado do overlay :!cmd (texto puro, sem Glamour)
+	shellCmd        string
+	shellDir        string
+	shellBuf        strings.Builder
+	shellRunning    bool
+	shellAutoScroll bool
+	shellRunID      int
+	shellCh         <-chan shell.Chunk
+	shellCancel     context.CancelFunc
+	shellExitInfo   string
+
+	// Estado de streaming do subagente
+	agentRunning bool
+	agentRunID   int
+	agentTarget  string
+	agentCh      <-chan agent.StreamChunk
+	agentCancel  context.CancelFunc
+	agentBuf     strings.Builder
+
+	// Estado auxiliar para pickers e confirmação segura de work_dir
+	pendingDispatchAgent string
+	pendingWorkDir       string
+
+	// Busca no buffer ativo (/ + n/N)
+	searchQuery string
+	searchLines []int
+	searchIdx   int
+
+	statusMsg string
+	errMsg    string
+}
+
+func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
+	if startWorkDir == "" {
+		if cfg.DefaultWorkDir != "" {
+			startWorkDir = cfg.DefaultWorkDir
+		} else if wd, err := os.Getwd(); err == nil {
+			startWorkDir = wd
+		}
+	}
+	startWorkDir = config.ExpandPath(startWorkDir)
+
+	mgr, err := session.NewManager(cfg.SessionsDir)
+	if err != nil {
+		return nil, err
+	}
+
+	activeAgent := cfg.DefaultAgent
+	if activeAgent == "" && len(cfg.Agents) > 0 {
+		activeAgent = cfg.Agents[0].Name
+	}
+
+	sess, err := mgr.New(cfg.ResearchDir, startWorkDir, activeAgent)
+	if err != nil {
+		return nil, err
+	}
+
+	histPath := filepath.Join(filepath.Dir(cfg.SessionsDir), "dir_history.json")
+	dirHistory := session.NewDirHistory(histPath)
+	_ = dirHistory.Record(startWorkDir)
+
+	runners := make(map[string]agent.AgentRunner, len(cfg.Agents))
+	for _, ac := range cfg.Agents {
+		runners[ac.Name] = agent.NewCLIRunner(ac)
+	}
+
+	ta := textarea.New()
+	ta.Placeholder = "Pressione i para digitar um prompt... (Esc volta para NORMAL)"
+	ta.SetHeight(3)
+	ta.ShowLineNumbers = false
+	ta.Prompt = "❯ "
+	ta.Blur()
+
+	ci := textinput.New()
+	ci.CharLimit = 512
+	ci.Prompt = ":"
+	ci.Blur()
+
+	m := &AppModel{
+		cfg:             cfg,
+		styles:          DefaultStyles(),
+		sessions:        mgr,
+		session:         sess,
+		dirHistory:      dirHistory,
+		runners:         runners,
+		shellExec:       shell.NewExecutor(),
+		mode:            ModeNormal,
+		overlay:         OverlayNone,
+		viewport:        viewport.New(80, 20),
+		shellView:       viewport.New(80, 20),
+		promptIn:        ta,
+		cmdIn:           ci,
+		picker:          NewPickerModel(),
+		md:              NewMarkdownRenderer(78),
+		autoScroll:      true,
+		shellAutoScroll: true,
+		statusMsg:       fmt.Sprintf("Sessão %s pronta. i=INSERT | :=COMMAND | Ctrl+p=:dir | :help", sess.Meta.ID),
+	}
+	m.refreshMainView(true)
+	return m, nil
+}
+
+// Cleanup cancela quaisquer processos filhos ativos (subagentes ou :!cmd).
+func (m *AppModel) Cleanup() {
+	if m.agentCancel != nil {
+		m.agentCancel()
+		m.agentCancel = nil
+	}
+	if m.shellCancel != nil {
+		m.shellCancel()
+		m.shellCancel = nil
+	}
+}
+
+func (m *AppModel) Init() tea.Cmd {
+	return nil
+}
+
+func (m *AppModel) currentAgentConfig() *config.AgentConfig {
+	if m.session != nil {
+		if a, ok := m.cfg.FindAgent(m.session.Meta.ActiveAgent); ok {
+			return a
+		}
+	}
+	return m.cfg.DefaultAgentConfig()
+}
+
+func (m *AppModel) activeAgentName() string {
+	if m.session != nil && m.session.Meta.ActiveAgent != "" {
+		return m.session.Meta.ActiveAgent
+	}
+	return m.cfg.DefaultAgent
+}
+
+func (m *AppModel) activeDir() string {
+	if a := m.currentAgentConfig(); a != nil && a.Role == config.RoleResearch {
+		return m.session.Meta.ResearchDir
+	}
+	return m.session.Meta.WorkDir
+}
+
+func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		m.ready = true
+		m.relayout()
+		return m, nil
+
+	case shellChunkMsg:
+		return m.handleShellChunk(msg)
+
+	case agentChunkMsg:
+		return m.handleAgentChunk(msg)
+
+	case tea.KeyMsg:
+		if msg.String() == "ctrl+c" {
+			return m.handleCtrlC()
+		}
+
+		// Prompt explícito de confirmação de mudança de work_dir tem prioridade.
+		if m.mode == ModeConfirmDir {
+			return m.updateConfirmDir(msg)
+		}
+
+		// Pickers fuzzy (Telescope) capturam teclado até Enter ou Esc.
+		if m.isPickerOverlay() {
+			return m.updatePicker(msg)
+		}
+
+		switch m.mode {
+		case ModeInsert:
+			return m.updateInsert(msg)
+		case ModeCommand:
+			return m.updateCommand(msg)
+		case ModeSearch:
+			return m.updateSearch(msg)
+		default:
+			return m.updateNormal(msg)
+		}
+	}
+
+	return m, nil
+}
+
+func (m *AppModel) isPickerOverlay() bool {
+	switch m.overlay {
+	case OverlayDirPicker, OverlayAgentPicker, OverlayDispatchPicker, OverlayViewPicker, OverlaySessionPicker:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *AppModel) handleCtrlC() (tea.Model, tea.Cmd) {
+	if m.overlay == OverlayShell && m.shellRunning && m.shellCancel != nil {
+		m.shellCancel()
+		m.shellCancel = nil
+		m.shellRunning = false
+		m.statusMsg = "Comando :! cancelado via Ctrl+c."
+		return m, nil
+	}
+	if m.agentRunning && m.agentCancel != nil {
+		m.agentCancel()
+		m.agentCancel = nil
+		m.statusMsg = fmt.Sprintf("Cancelando execução de %s...", m.agentTarget)
+		return m, nil
+	}
+	m.Cleanup()
+	return m, tea.Quit
+}
+
+func (m *AppModel) relayout() {
+	if m.width <= 0 || m.height <= 0 {
+		return
+	}
+
+	// Layout principal:
+	// 1 statusline + viewport + 5 promptBox + 1 bottomBar
+	vpHeight := max(3, m.height-7)
+	m.viewport.Width = m.width
+	m.viewport.Height = vpHeight
+
+	// Layout do overlay :!cmd:
+	// 1 statusline + 1 header + shellView + 1 bottomBar
+	shellHeight := max(3, m.height-3)
+	m.shellView.Width = m.width
+	m.shellView.Height = shellHeight
+
+	m.promptIn.SetWidth(max(10, m.width-4))
+	m.cmdIn.Width = max(10, m.width-4)
+
+	mdWidth := max(20, m.width-2)
+	if m.historyWidth != mdWidth {
+		m.md.SetWidth(mdWidth)
+		m.historyWidth = 0 // força re-render do cache na nova largura
+		m.refreshMainView(false)
+	}
+}
+
+func (m *AppModel) activeViewport() *viewport.Model {
+	if m.overlay == OverlayShell {
+		return &m.shellView
+	}
+	return &m.viewport
+}
+
+func (m *AppModel) activeSearchContent() string {
+	if m.overlay == OverlayShell {
+		return m.shellBuf.String()
+	}
+	return m.rawMainContent
+}
+
+func (m *AppModel) syncActiveAutoScroll() {
+	if m.overlay == OverlayShell {
+		m.shellAutoScroll = m.shellView.AtBottom()
+	} else {
+		m.autoScroll = m.viewport.AtBottom()
+	}
+}
+
+func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	vp := m.activeViewport()
+
+	switch msg.String() {
+	case "j", "down":
+		vp.LineDown(1)
+		m.syncActiveAutoScroll()
+	case "k", "up":
+		vp.LineUp(1)
+		m.syncActiveAutoScroll()
+	case "ctrl+d":
+		vp.HalfPageDown()
+		m.syncActiveAutoScroll()
+	case "ctrl+u":
+		vp.HalfPageUp()
+		m.syncActiveAutoScroll()
+	case "ctrl+f", "pgdown":
+		vp.PageDown()
+		m.syncActiveAutoScroll()
+	case "ctrl+b", "pgup":
+		vp.PageUp()
+		m.syncActiveAutoScroll()
+	case "g":
+		vp.GotoTop()
+		m.syncActiveAutoScroll()
+	case "G":
+		vp.GotoBottom()
+		m.syncActiveAutoScroll()
+	case "n":
+		m.jumpSearch(1)
+	case "N":
+		m.jumpSearch(-1)
+	case "/":
+		m.mode = ModeSearch
+		m.errMsg = ""
+		m.cmdIn.Prompt = "/"
+		m.cmdIn.SetValue("")
+		m.cmdIn.Focus()
+		return m, textinput.Blink
+	case "i":
+		if m.overlay == OverlayShell {
+			return m, nil
+		}
+		m.mode = ModeInsert
+		m.errMsg = ""
+		m.promptIn.Focus()
+		return m, textarea.Blink
+	case ":":
+		m.mode = ModeCommand
+		m.errMsg = ""
+		m.cmdIn.Prompt = ":"
+		m.cmdIn.SetValue("")
+		m.cmdIn.Focus()
+		return m, textinput.Blink
+	case "ctrl+p":
+		if m.overlay == OverlayShell {
+			return m, nil
+		}
+		return m, m.openDirPicker()
+	case "esc":
+		m.errMsg = ""
+		if m.overlay == OverlayShell {
+			if m.shellRunning && m.shellCancel != nil {
+				m.shellCancel()
+				m.shellCancel = nil
+				m.shellRunning = false
+			}
+			m.overlay = OverlayNone
+			m.statusMsg = "Overlay :! fechado."
+			return m, nil
+		}
+		if m.viewDocPath != "" {
+			m.viewDocPath = ""
+			m.viewDocRawMD = ""
+			m.refreshMainView(false)
+			m.statusMsg = "Retornou para a conversa."
+		}
+	}
+	return m, nil
+}
+
+func (m *AppModel) updateInsert(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if msg.String() == "esc" {
+		m.mode = ModeNormal
+		m.promptIn.Blur()
+		return m, nil
+	}
+
+	if m.isSubmitKey(msg) {
+		text := strings.TrimSpace(m.promptIn.Value())
+		if text == "" {
+			return m, nil
+		}
+		m.promptIn.Reset()
+		m.mode = ModeNormal
+		m.promptIn.Blur()
+		return m.startAgentPrompt(m.activeAgentName(), text, "")
+	}
+
+	if m.cfg.SubmitKey == "enter" && msg.String() == "alt+enter" {
+		m.promptIn.InsertString("\n")
+		return m, nil
+	}
+
+	var cmd tea.Cmd
+	m.promptIn, cmd = m.promptIn.Update(msg)
+	return m, cmd
+}
+
+func (m *AppModel) isSubmitKey(msg tea.KeyMsg) bool {
+	key := msg.String()
+	switch m.cfg.SubmitKey {
+	case "ctrl+s":
+		return key == "ctrl+s"
+	case "ctrl+enter":
+		return key == "ctrl+enter" || key == "ctrl+j"
+	default:
+		return key == "enter"
+	}
+}
+
+func (m *AppModel) updateCommand(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.mode = ModeNormal
+		m.cmdIn.Blur()
+		m.cmdIn.SetValue("")
+		return m, nil
+	case "enter":
+		raw := m.cmdIn.Value()
+		m.mode = ModeNormal
+		m.cmdIn.Blur()
+		m.cmdIn.SetValue("")
+		return m.executeCommand(raw)
+	}
+	var cmd tea.Cmd
+	m.cmdIn, cmd = m.cmdIn.Update(msg)
+	return m, cmd
+}
+
+func (m *AppModel) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.mode = ModeNormal
+		m.cmdIn.Blur()
+		m.cmdIn.SetValue("")
+		return m, nil
+	case "enter":
+		q := strings.TrimSpace(m.cmdIn.Value())
+		m.mode = ModeNormal
+		m.cmdIn.Blur()
+		m.cmdIn.SetValue("")
+		m.runSearch(q)
+		return m, nil
+	}
+	var cmd tea.Cmd
+	m.cmdIn, cmd = m.cmdIn.Update(msg)
+	return m, cmd
+}
+
+func (m *AppModel) updateConfirmDir(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch strings.ToLower(msg.String()) {
+	case "y":
+		target := m.pendingWorkDir
+		m.pendingWorkDir = ""
+		m.mode = ModeNormal
+		if err := m.applyWorkDir(target); err != nil {
+			m.errMsg = err.Error()
+		} else {
+			m.statusMsg = fmt.Sprintf("work_dir alterado para %s", shortenHome(target))
+		}
+	case "n", "esc":
+		declined := m.pendingWorkDir
+		m.pendingWorkDir = ""
+		m.mode = ModeNormal
+		m.statusMsg = fmt.Sprintf("Troca para %s recusada; mantido %s.", shortenHome(declined), shortenHome(m.session.Meta.WorkDir))
+	}
+	return m, nil
+}
+
+func (m *AppModel) runSearch(q string) {
+	m.searchQuery = q
+	m.searchLines = FindMatchingLines(m.activeSearchContent(), q)
+	m.searchIdx = 0
+	if len(m.searchLines) == 0 {
+		m.errMsg = fmt.Sprintf("Nenhuma ocorrência para %q", q)
+		return
+	}
+	m.errMsg = ""
+	vp := m.activeViewport()
+	vp.SetYOffset(m.searchLines[0])
+	m.syncActiveAutoScroll()
+	m.statusMsg = fmt.Sprintf("Busca %q: 1/%d", q, len(m.searchLines))
+}
+
+func (m *AppModel) jumpSearch(delta int) {
+	if len(m.searchLines) == 0 {
+		if m.searchQuery != "" {
+			m.errMsg = fmt.Sprintf("Nenhuma ocorrência para %q", m.searchQuery)
+		}
+		return
+	}
+	m.searchIdx = (m.searchIdx + delta + len(m.searchLines)) % len(m.searchLines)
+	vp := m.activeViewport()
+	vp.SetYOffset(m.searchLines[m.searchIdx])
+	m.syncActiveAutoScroll()
+	m.statusMsg = fmt.Sprintf("Busca %q: %d/%d", m.searchQuery, m.searchIdx+1, len(m.searchLines))
+}
+
+func (m *AppModel) executeCommand(raw string) (tea.Model, tea.Cmd) {
+	cmd, err := ParseCommand(raw)
+	if err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	m.errMsg = ""
+
+	switch cmd.Kind {
+	case CmdQuit:
+		m.Cleanup()
+		return m, tea.Quit
+
+	case CmdHelp:
+		m.overlay = OverlayNone
+		m.viewDocPath = "[ajuda]"
+		m.viewDocRawMD = m.welcomeMarkdown()
+		m.refreshMainView(true)
+		m.statusMsg = "Ajuda exibida (Esc volta para a conversa)."
+		return m, nil
+
+	case CmdShell:
+		return m.startShellCommand(cmd.ShellCmd)
+
+	case CmdDir:
+		if cmd.DirPath == "" {
+			return m, m.openDirPicker()
+		}
+		target := config.ExpandPath(cmd.DirPath)
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(m.session.Meta.WorkDir, target)
+		}
+		if err := m.applyWorkDir(target); err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		m.statusMsg = fmt.Sprintf("work_dir alterado para %s", shortenHome(target))
+		return m, nil
+
+	case CmdAgent:
+		if cmd.AgentName == "" {
+			return m, m.openAgentPicker()
+		}
+		if err := m.switchAgent(cmd.AgentName); err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		return m, nil
+
+	case CmdDispatch:
+		if _, ok := m.runners[cmd.AgentName]; !ok {
+			m.errMsg = fmt.Sprintf("agente %q não configurado", cmd.AgentName)
+			return m, nil
+		}
+		if cmd.FilePath == "" {
+			m.pendingDispatchAgent = cmd.AgentName
+			return m, m.openMarkdownPicker(OverlayDispatchPicker, fmt.Sprintf("Dispatch (%s) — escolha um .md", cmd.AgentName))
+		}
+		return m.dispatchMarkdown(cmd.AgentName, cmd.FilePath)
+
+	case CmdView:
+		if cmd.FilePath == "" {
+			return m, m.openMarkdownPicker(OverlayViewPicker, "Visualizar arquivo .md (Dir X)")
+		}
+		return m.openMarkdownView(cmd.FilePath)
+
+	case CmdReset:
+		return m.handleReset()
+
+	case CmdSession:
+		return m.handleSessionCommand(cmd)
+	}
+
+	return m, nil
+}
+
+// --- Fase 3: Executor :!cmd em texto puro ---
+
+func (m *AppModel) startShellCommand(command string) (tea.Model, tea.Cmd) {
+	if m.shellRunning && m.shellCancel != nil {
+		m.shellCancel()
+		m.shellCancel = nil
+	}
+
+	dir := m.activeDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	ch, err := m.shellExec.RunStream(ctx, dir, command)
+	if err != nil {
+		cancel()
+		m.errMsg = err.Error()
+		return m, nil
+	}
+
+	m.shellRunID++
+	m.shellCmd = command
+	m.shellDir = dir
+	m.shellBuf.Reset()
+	m.shellRunning = true
+	m.shellAutoScroll = true
+	m.shellCh = ch
+	m.shellCancel = cancel
+	m.shellExitInfo = "executando..."
+	m.overlay = OverlayShell
+
+	m.shellView.SetContent("(executando...)")
+	m.shellView.GotoTop()
+	m.statusMsg = fmt.Sprintf("Executando :! %s em %s (Esc fecha, Ctrl+c cancela)", command, shortenHome(dir))
+
+	return m, waitShellChunk(m.shellRunID, ch)
+}
+
+func waitShellChunk(runID int, ch <-chan shell.Chunk) tea.Cmd {
+	return func() tea.Msg {
+		chunk, ok := <-ch
+		if !ok {
+			return shellChunkMsg{runID: runID, chunk: shell.Chunk{Done: true}}
+		}
+		return shellChunkMsg{runID: runID, chunk: chunk}
+	}
+}
+
+func (m *AppModel) handleShellChunk(msg shellChunkMsg) (tea.Model, tea.Cmd) {
+	if msg.runID != m.shellRunID {
+		return m, nil
+	}
+	if msg.chunk.Text != "" {
+		m.shellBuf.WriteString(msg.chunk.Text)
+		m.updateShellViewport()
+	}
+	if msg.chunk.Done {
+		m.shellRunning = false
+		if m.shellCancel != nil {
+			m.shellCancel()
+			m.shellCancel = nil
+		}
+		if m.shellBuf.Len() == 0 {
+			m.shellBuf.WriteString("(sem saída)")
+		}
+		if msg.chunk.Err != nil {
+			m.shellExitInfo = fmt.Sprintf("exit %d (%s)", msg.chunk.ExitCode, msg.chunk.Duration.Round(time.Millisecond))
+		} else {
+			m.shellExitInfo = fmt.Sprintf("exit 0 (%s)", msg.chunk.Duration.Round(time.Millisecond))
+		}
+		m.updateShellViewport()
+		m.statusMsg = fmt.Sprintf(":! %s concluído (%s) — Esc fecha", m.shellCmd, m.shellExitInfo)
+		return m, nil
+	}
+	return m, waitShellChunk(m.shellRunID, m.shellCh)
+}
+
+func (m *AppModel) updateShellViewport() {
+	wasAtBottom := m.shellView.AtBottom()
+	m.shellView.SetContent(m.shellBuf.String())
+	if m.shellAutoScroll || wasAtBottom {
+		m.shellView.GotoBottom()
+	}
+}
+
+// --- Fase 4: Pickers fuzzy estilo Telescope ---
+
+func (m *AppModel) openDirPicker() tea.Cmd {
+	cands := session.CollectDirectoryCandidates(m.cfg.FavoriteDirs, m.dirHistory.List(), m.session.Meta.WorkDir)
+	items := make([]PickerItem, 0, len(cands))
+	for _, c := range cands {
+		items = append(items, PickerItem{
+			Label: shortenHome(c.Path),
+			Value: c.Path,
+			Tag:   c.Tag,
+		})
+	}
+	m.overlay = OverlayDirPicker
+	return m.picker.Open("Telescope :dir — Selecionar work_dir (Dir Y)", items)
+}
+
+func (m *AppModel) openAgentPicker() tea.Cmd {
+	items := make([]PickerItem, 0, len(m.cfg.Agents))
+	for _, a := range m.cfg.Agents {
+		tag := a.Role
+		if a.Name == m.activeAgentName() {
+			tag += "*"
+		}
+		items = append(items, PickerItem{
+			Label:  a.Name,
+			Value:  a.Name,
+			Tag:    tag,
+			Detail: a.Description,
+		})
+	}
+	m.overlay = OverlayAgentPicker
+	return m.picker.Open("Selecionar Agente (:agent)", items)
+}
+
+func (m *AppModel) openMarkdownPicker(kind OverlayKind, title string) tea.Cmd {
+	files := collectMarkdownFiles(m.session.Meta.ResearchDir)
+	items := make([]PickerItem, 0, len(files))
+	for _, f := range files {
+		rel, err := filepath.Rel(m.session.Meta.ResearchDir, f)
+		if err != nil {
+			rel = filepath.Base(f)
+		}
+		items = append(items, PickerItem{
+			Label: rel,
+			Value: f,
+			Tag:   "md",
+		})
+	}
+	m.overlay = kind
+	return m.picker.Open(title, items)
+}
+
+func (m *AppModel) openSessionPicker() tea.Cmd {
+	metas, err := m.sessions.List()
+	if err != nil {
+		m.errMsg = err.Error()
+		return nil
+	}
+	items := make([]PickerItem, 0, len(metas))
+	for _, meta := range metas {
+		tag := meta.ActiveAgent
+		if meta.ID == m.session.Meta.ID {
+			tag += "*"
+		}
+		items = append(items, PickerItem{
+			Label:  meta.ID,
+			Value:  meta.ID,
+			Tag:    tag,
+			Detail: fmt.Sprintf("%s • %s", shortenHome(meta.WorkDir), meta.UpdatedAt.Format("02/01 15:04")),
+		})
+	}
+	m.overlay = OverlaySessionPicker
+	return m.picker.Open("Sessões persistidas (:session)", items)
+}
+
+func (m *AppModel) updatePicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	item, ok, cancelled, cmd := m.picker.Update(msg)
+	if cancelled {
+		m.picker.Close()
+		m.overlay = OverlayNone
+		m.pendingDispatchAgent = ""
+		return m, nil
+	}
+	if !ok {
+		return m, cmd
+	}
+
+	kind := m.overlay
+	m.picker.Close()
+	m.overlay = OverlayNone
+
+	switch kind {
+	case OverlayDirPicker:
+		if err := m.applyWorkDir(item.Value); err != nil {
+			m.errMsg = err.Error()
+		} else {
+			m.statusMsg = fmt.Sprintf("work_dir alterado para %s", shortenHome(item.Value))
+		}
+	case OverlayAgentPicker:
+		if err := m.switchAgent(item.Value); err != nil {
+			m.errMsg = err.Error()
+		}
+	case OverlayDispatchPicker:
+		targetAgent := m.pendingDispatchAgent
+		m.pendingDispatchAgent = ""
+		return m.dispatchMarkdown(targetAgent, item.Value)
+	case OverlayViewPicker:
+		return m.openMarkdownView(item.Value)
+	case OverlaySessionPicker:
+		return m.loadSessionByID(item.Value)
+	}
+	return m, nil
+}
+
+// --- Fase 5: Subagentes (AgentRunner), :dispatch, :reset e :session ---
+
+func (m *AppModel) applyWorkDir(target string) error {
+	target = filepath.Clean(config.ExpandPath(target))
+	info, err := os.Stat(target)
+	if err != nil || !info.IsDir() {
+		return fmt.Errorf("diretório inválido: %s", target)
+	}
+	m.session.Meta.WorkDir = target
+	_ = m.dirHistory.Record(target)
+	_ = m.sessions.SaveMeta(m.session)
+	return nil
+}
+
+func (m *AppModel) switchAgent(name string) error {
+	ac, ok := m.cfg.FindAgent(name)
+	if !ok {
+		return fmt.Errorf("agente %q não configurado", name)
+	}
+	m.session.Meta.ActiveAgent = ac.Name
+	_ = m.sessions.SaveMeta(m.session)
+	m.statusMsg = fmt.Sprintf("Agente ativo: %s (%s) — dir: %s", ac.Name, ac.Role, shortenHome(m.activeDir()))
+	return nil
+}
+
+func (m *AppModel) resolveMarkdownPath(rawPath string) string {
+	p := config.ExpandPath(rawPath)
+	if filepath.IsAbs(p) {
+		return p
+	}
+	inResearch := filepath.Join(m.session.Meta.ResearchDir, p)
+	if _, err := os.Stat(inResearch); err == nil {
+		return inResearch
+	}
+	return filepath.Join(m.session.Meta.WorkDir, p)
+}
+
+func (m *AppModel) openMarkdownView(rawPath string) (tea.Model, tea.Cmd) {
+	p := m.resolveMarkdownPath(rawPath)
+	data, err := os.ReadFile(p)
+	if err != nil {
+		m.errMsg = fmt.Sprintf("erro ao abrir %s: %v", p, err)
+		return m, nil
+	}
+	m.viewDocPath = p
+	m.viewDocRawMD = string(data)
+	m.refreshMainView(true)
+	m.statusMsg = fmt.Sprintf("Visualizando %s (Esc volta para a conversa).", shortenHome(p))
+	return m, nil
+}
+
+func (m *AppModel) dispatchMarkdown(agentName, rawPath string) (tea.Model, tea.Cmd) {
+	ac, ok := m.cfg.FindAgent(agentName)
+	if !ok {
+		m.errMsg = fmt.Sprintf("agente %q não configurado", agentName)
+		return m, nil
+	}
+	specPath := m.resolveMarkdownPath(rawPath)
+	data, err := os.ReadFile(specPath)
+	if err != nil {
+		m.errMsg = fmt.Sprintf("erro ao ler spec %s: %v", specPath, err)
+		return m, nil
+	}
+
+	m.session.Meta.ActiveAgent = ac.Name
+	_ = m.sessions.SaveMeta(m.session)
+
+	prompt := fmt.Sprintf("Execute o plano/spec descrito em `%s` no diretório de trabalho `%s`.\n\n---\n\n%s",
+		specPath, m.session.Meta.WorkDir, string(data))
+
+	return m.startAgentPrompt(ac.Name, prompt, specPath)
+}
+
+func (m *AppModel) startAgentPrompt(agentName, prompt, specFile string) (tea.Model, tea.Cmd) {
+	if m.agentRunning {
+		m.errMsg = fmt.Sprintf("agente %s ainda está em execução (use Ctrl+c para cancelar)", m.agentTarget)
+		return m, nil
+	}
+
+	runner, ok := m.runners[agentName]
+	if !ok {
+		m.errMsg = fmt.Sprintf("agente %q não encontrado", agentName)
+		return m, nil
+	}
+	ac, _ := m.cfg.FindAgent(agentName)
+
+	runDir := m.session.Meta.WorkDir
+	if runner.Role() == agent.RoleResearch && specFile == "" {
+		runDir = m.session.Meta.ResearchDir
+	}
+
+	configuredCtx := ""
+	if ac != nil {
+		configuredCtx = ac.ContextPath
+	}
+	ctxFile := m.sessions.ContextFilePath(m.session, agentName, configuredCtx)
+
+	displayPrompt := prompt
+	if specFile != "" {
+		displayPrompt = fmt.Sprintf("[dispatch -> %s | spec: %s]\n\n%s", agentName, shortenHome(specFile), prompt)
+	}
+	if err := m.sessions.AppendMessage(m.session, session.Message{
+		Sender:  session.SenderUser,
+		Agent:   agentName,
+		Content: displayPrompt,
+	}); err != nil {
+		m.errMsg = fmt.Sprintf("erro ao salvar mensagem: %v", err)
+		return m, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ch, err := runner.Run(ctx, agent.RunRequest{
+		Prompt:      prompt,
+		Dir:         runDir,
+		ContextFile: ctxFile,
+		SpecFile:    specFile,
+	})
+	if err != nil {
+		cancel()
+		_ = m.sessions.AppendMessage(m.session, session.Message{
+			Sender:  session.SenderSystem,
+			Agent:   agentName,
+			Content: fmt.Sprintf("Falha ao iniciar agente `%s`: %v", agentName, err),
+		})
+		m.historyWidth = 0
+		m.viewDocPath = ""
+		m.refreshMainView(false)
+		m.errMsg = err.Error()
+		return m, nil
+	}
+
+	m.viewDocPath = ""
+	m.viewDocRawMD = ""
+	m.agentRunID++
+	m.agentRunning = true
+	m.agentTarget = agentName
+	m.agentCh = ch
+	m.agentCancel = cancel
+	m.agentBuf.Reset()
+	m.autoScroll = true
+	m.historyWidth = 0
+	m.refreshMainView(false)
+	m.statusMsg = fmt.Sprintf("Executando %s em %s... (Ctrl+c cancela)", agentName, shortenHome(runDir))
+
+	return m, waitAgentChunk(m.agentRunID, ch)
+}
+
+func waitAgentChunk(runID int, ch <-chan agent.StreamChunk) tea.Cmd {
+	return func() tea.Msg {
+		chunk, ok := <-ch
+		if !ok {
+			return agentChunkMsg{runID: runID, chunk: agent.StreamChunk{Done: true}}
+		}
+		return agentChunkMsg{runID: runID, chunk: chunk}
+	}
+}
+
+func (m *AppModel) handleAgentChunk(msg agentChunkMsg) (tea.Model, tea.Cmd) {
+	if msg.runID != m.agentRunID {
+		return m, nil
+	}
+	if msg.chunk.Text != "" {
+		m.agentBuf.WriteString(msg.chunk.Text)
+		if m.viewDocPath == "" {
+			m.updateStreamingViewport()
+		}
+	}
+	if msg.chunk.Done {
+		m.agentRunning = false
+		if m.agentCancel != nil {
+			m.agentCancel()
+			m.agentCancel = nil
+		}
+
+		reply := strings.TrimSpace(m.agentBuf.String())
+		if msg.chunk.Err != nil {
+			if reply != "" {
+				reply += "\n\n"
+			}
+			reply += fmt.Sprintf("> **Aviso:** execução finalizada com erro: `%v`", msg.chunk.Err)
+			m.errMsg = msg.chunk.Err.Error()
+		} else {
+			m.errMsg = ""
+			m.statusMsg = fmt.Sprintf("%s concluiu a resposta.", m.agentTarget)
+		}
+		if reply == "" {
+			reply = "_(agente encerrou sem saída)_"
+		}
+
+		_ = m.sessions.AppendMessage(m.session, session.Message{
+			Sender:  session.SenderAgent,
+			Agent:   m.agentTarget,
+			Content: reply,
+		})
+		m.agentBuf.Reset()
+		m.historyWidth = 0
+		if m.viewDocPath == "" {
+			m.refreshMainView(false)
+		}
+
+		// Verificação segura de troca de work_dir sugerida pelo agente.
+		if suggested, ok := agent.DetectWorkDirSuggestion(reply); ok {
+			if agent.NeedsWorkDirConfirm(m.session.Meta.WorkDir, suggested) {
+				m.pendingWorkDir = suggested
+				m.mode = ModeConfirmDir
+			}
+		}
+		return m, nil
+	}
+	return m, waitAgentChunk(m.agentRunID, m.agentCh)
+}
+
+func (m *AppModel) handleReset() (tea.Model, tea.Cmd) {
+	agentName := m.activeAgentName()
+	configured := ""
+	if ac := m.currentAgentConfig(); ac != nil {
+		configured = ac.ContextPath
+	}
+	archived, target, err := m.sessions.ResetContext(m.session, agentName, configured)
+	if err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+
+	notice := fmt.Sprintf("Contexto local do agente `%s` limpo em `%s`.", agentName, shortenHome(target))
+	if archived != "" {
+		notice += fmt.Sprintf(" Cópia arquivada em `%s`.", shortenHome(archived))
+	}
+	_ = m.sessions.AppendMessage(m.session, session.Message{
+		Sender:  session.SenderSystem,
+		Agent:   agentName,
+		Content: notice,
+	})
+	m.historyWidth = 0
+	m.viewDocPath = ""
+	m.refreshMainView(false)
+	m.statusMsg = fmt.Sprintf("Contexto de %s resetado localmente.", agentName)
+	return m, nil
+}
+
+func (m *AppModel) handleSessionCommand(cmd Command) (tea.Model, tea.Cmd) {
+	switch cmd.SessionAction {
+	case "new":
+		s, err := m.sessions.New(m.session.Meta.ResearchDir, m.session.Meta.WorkDir, m.activeAgentName())
+		if err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		m.session = s
+		m.viewDocPath = ""
+		m.historyWidth = 0
+		m.autoScroll = true
+		m.refreshMainView(true)
+		m.statusMsg = fmt.Sprintf("Nova sessão criada: %s", s.Meta.ID)
+		return m, nil
+
+	case "load":
+		return m.loadSessionByID(cmd.SessionID)
+
+	default: // "list"
+		return m, m.openSessionPicker()
+	}
+}
+
+func (m *AppModel) loadSessionByID(id string) (tea.Model, tea.Cmd) {
+	s, err := m.sessions.Load(id)
+	if err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	m.session = s
+	if s.Meta.WorkDir != "" {
+		_ = m.dirHistory.Record(s.Meta.WorkDir)
+	}
+	m.viewDocPath = ""
+	m.historyWidth = 0
+	m.autoScroll = true
+	m.refreshMainView(false)
+	m.statusMsg = fmt.Sprintf("Sessão %s carregada (%d mensagens).", s.Meta.ID, len(s.Messages))
+	return m, nil
+}
+
+// --- Renderização do viewport principal ---
+
+func (m *AppModel) refreshMainView(resetTop bool) {
+	if m.viewDocPath != "" {
+		rendered := m.md.Render(m.viewDocRawMD)
+		m.rawMainContent = rendered
+		m.viewport.SetContent(rendered)
+		if resetTop {
+			m.viewport.GotoTop()
+		}
+		return
+	}
+
+	mdWidth := max(20, m.width-2)
+	if m.historyWidth != mdWidth {
+		m.md.SetWidth(mdWidth)
+		m.renderedHistory = m.md.Render(m.buildConversationMarkdown())
+		m.historyWidth = mdWidth
+	}
+
+	content := m.renderedHistory
+	if m.agentRunning {
+		content = m.appendStreamingBlock(content)
+	}
+	m.rawMainContent = content
+
+	wasAtBottom := m.viewport.AtBottom()
+	m.viewport.SetContent(content)
+	if resetTop {
+		m.viewport.GotoTop()
+		m.autoScroll = m.viewport.AtBottom()
+	} else if m.autoScroll || wasAtBottom {
+		m.viewport.GotoBottom()
+		m.autoScroll = true
+	}
+}
+
+func (m *AppModel) updateStreamingViewport() {
+	content := m.appendStreamingBlock(m.renderedHistory)
+	m.rawMainContent = content
+	wasAtBottom := m.viewport.AtBottom()
+	m.viewport.SetContent(content)
+	if m.autoScroll || wasAtBottom {
+		m.viewport.GotoBottom()
+		m.autoScroll = true
+	}
+}
+
+func (m *AppModel) appendStreamingBlock(base string) string {
+	header := m.styles.StreamingBadge.Render(fmt.Sprintf(" %s (streaming...) ", m.agentTarget))
+	streamText := m.agentBuf.String()
+	if streamText == "" {
+		streamText = "(aguardando saída do subagente...)"
+	}
+	if base == "" {
+		return header + "\n\n" + streamText
+	}
+	return base + "\n\n" + header + "\n\n" + streamText
+}
+
+func (m *AppModel) buildConversationMarkdown() string {
+	if m.session == nil || len(m.session.Messages) == 0 {
+		return m.welcomeMarkdown()
+	}
+	var sb strings.Builder
+	for i, msg := range m.session.Messages {
+		if i > 0 {
+			sb.WriteString("\n\n---\n\n")
+		}
+		ts := msg.Timestamp.Format("15:04:05")
+		switch msg.Sender {
+		case session.SenderUser:
+			sb.WriteString(fmt.Sprintf("### Você → `%s` (%s)\n\n%s", msg.Agent, ts, msg.Content))
+		case session.SenderAgent:
+			sb.WriteString(fmt.Sprintf("### Agente `%s` (%s)\n\n%s", msg.Agent, ts, msg.Content))
+		default:
+			sb.WriteString(fmt.Sprintf("> **Sistema (%s):** %s", ts, msg.Content))
+		}
+	}
+	return sb.String()
+}
+
+func (m *AppModel) welcomeMarkdown() string {
+	return fmt.Sprintf(`# marshell
+
+Orquestrador TUI de subagentes com separação explícita de diretórios:
+
+- **Sessão:** `+"`%s`"+`
+- **Dir X (Pesquisa):** `+"`%s`"+`
+- **Dir Y (Trabalho):** `+"`%s`"+`
+- **Agente ativo:** `+"`%s`"+`
+
+## Atalhos (NORMAL)
+- `+"`j` / `k`"+` — rolar linha
+- `+"`Ctrl+d` / `Ctrl+u`"+` — meia página
+- `+"`Ctrl+f` / `Ctrl+b`"+` ou `+"`PgDn` / `PgUp`"+` — página inteira
+- `+"`g` / `G`"+` — início / fim
+- `+"`/`"+` — buscar no buffer (`+"`n` / `N`"+` próxima/anterior)
+- `+"`i`"+` — entrar em `+"`INSERT`"+` (enviar prompt)
+- `+"`:`"+` — entrar em `+"`COMMAND`"+`
+- `+"`Ctrl+p`"+` — picker fuzzy Telescope (`+"`:dir`"+`)
+- `+"`Esc`"+` — fechar overlay / voltar para a conversa
+
+## Comandos determinísticos
+- `+"`:! <cmd>`"+` — executa comando shell no diretório ativo (overlay paginado em texto puro)
+- `+"`:dir [caminho]`"+` — troca `+"`work_dir`"+` (sem argumento abre picker Telescope)
+- `+"`:agent [nome]`"+` — alterna o agente ativo (sem argumento abre picker fuzzy)
+- `+"`:dispatch <agente> [arquivo.md]`"+` — envia um plano `+"`.md`"+` do Dir X para um subagente no Dir Y
+- `+"`:view [arquivo.md]`"+` — visualiza um `+"`.md`"+` de pesquisa no pager
+- `+"`:reset`"+` — limpa/arquiva o contexto local sem chamar LLM
+- `+"`:session [new|list|load <id>]`"+` — gerencia sessões persistidas em JSONL
+- `+"`:q` / `:quit`"+` — encerra com limpeza de processos filhos
+`, m.session.Meta.ID, m.session.Meta.ResearchDir, m.session.Meta.WorkDir, m.activeAgentName())
+}
+
+// --- View ---
+
+func (m *AppModel) View() string {
+	if !m.ready {
+		return "Inicializando marshell..."
+	}
+
+	statusLine := m.renderStatusLine()
+	bottomBar := m.renderBottomBar()
+
+	if m.overlay == OverlayShell {
+		hdrText := fmt.Sprintf(":! %s   [%s]   %s   (Esc fecha)", m.shellCmd, shortenHome(m.shellDir), m.shellExitInfo)
+		hdr := m.styles.OverlayHeader.Width(m.width).MaxHeight(1).Render(truncateRunes(hdrText, max(10, m.width-2)))
+		return lipgloss.JoinVertical(lipgloss.Left, statusLine, hdr, m.shellView.View(), bottomBar)
+	}
+
+	if m.isPickerOverlay() {
+		pickerView := m.picker.View(m.width, max(8, m.height-2), m.styles)
+		centered := lipgloss.Place(m.width, max(3, m.height-2), lipgloss.Center, lipgloss.Center, pickerView)
+		return lipgloss.JoinVertical(lipgloss.Left, statusLine, centered, bottomBar)
+	}
+
+	promptStyle := m.styles.PromptBox
+	if m.mode == ModeInsert {
+		promptStyle = m.styles.PromptBoxFocus
+	}
+	promptBox := promptStyle.Width(max(10, m.width-2)).Render(m.promptIn.View())
+
+	return lipgloss.JoinVertical(lipgloss.Left, statusLine, m.viewport.View(), promptBox, bottomBar)
+}
+
+func (m *AppModel) renderStatusLine() string {
+	var modeStyle lipgloss.Style
+	switch m.mode {
+	case ModeInsert:
+		modeStyle = m.styles.ModeInsert
+	case ModeCommand:
+		modeStyle = m.styles.ModeCommand
+	case ModeSearch:
+		modeStyle = m.styles.ModeSearch
+	case ModeConfirmDir:
+		modeStyle = m.styles.ModeConfirm
+	default:
+		modeStyle = m.styles.ModeNormal
+	}
+	modeBadge := modeStyle.Render(m.mode.String())
+
+	agentStyle := m.styles.AgentCode
+	roleTag := "Y"
+	if a := m.currentAgentConfig(); a != nil && a.Role == config.RoleResearch {
+		agentStyle = m.styles.AgentResearch
+		roleTag = "X"
+	}
+	agentLabel := fmt.Sprintf("%s [%s]", m.activeAgentName(), roleTag)
+	if m.overlay == OverlayShell {
+		agentLabel = "SHELL :!"
+	}
+	agentBadge := agentStyle.Render(agentLabel)
+
+	dirDisplay := shortenHome(m.activeDir())
+	if m.overlay == OverlayShell {
+		dirDisplay = shortenHome(m.shellDir)
+	}
+	dirBadge := m.styles.DirBadge.Render(dirDisplay)
+
+	var leftParts []string
+	leftParts = append(leftParts, modeBadge, " ", agentBadge, " ", dirBadge)
+	if m.agentRunning {
+		leftParts = append(leftParts, " ", m.styles.StreamingBadge.Render("STREAM"))
+	}
+	left := lipgloss.JoinHorizontal(lipgloss.Center, leftParts...)
+
+	activeVP := m.viewport
+	if m.overlay == OverlayShell {
+		activeVP = m.shellView
+	}
+	pageBadge := m.styles.PageBadge.Render(FormatPage(ViewportPage(activeVP)))
+
+	gap := m.width - lipgloss.Width(left) - lipgloss.Width(pageBadge)
+	if gap < 1 {
+		gap = 1
+	}
+	spacer := m.styles.StatusBar.Render(strings.Repeat(" ", gap))
+	return m.styles.StatusBar.Width(m.width).MaxHeight(1).Render(left + spacer + pageBadge)
+}
+
+func (m *AppModel) renderBottomBar() string {
+	maxText := max(10, m.width-2)
+	if m.mode == ModeConfirmDir {
+		prompt := fmt.Sprintf("Mudar work_dir para %s? [y/n]", m.pendingWorkDir)
+		return m.styles.ConfirmBar.Width(m.width).MaxHeight(1).Render(truncateRunes(prompt, maxText))
+	}
+	if m.mode == ModeCommand || m.mode == ModeSearch {
+		return m.styles.CommandBar.Width(m.width).MaxHeight(1).Render(m.cmdIn.View())
+	}
+	if m.errMsg != "" {
+		return m.styles.StatusError.Width(m.width).MaxHeight(1).Render(truncateRunes("ERRO: "+m.errMsg, m.width))
+	}
+	return m.styles.StatusInfo.Width(m.width).MaxHeight(1).Render(truncateRunes(m.statusMsg, m.width))
+}
+
+func truncateRunes(s string, maxLen int) string {
+	s = strings.ReplaceAll(s, "\n", " ")
+	r := []rune(s)
+	if maxLen <= 0 || len(r) <= maxLen {
+		return s
+	}
+	if maxLen <= 1 {
+		return "…"
+	}
+	return string(r[:maxLen-1]) + "…"
+}
+
+func shortenHome(p string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return p
+	}
+	if p == home {
+		return "~"
+	}
+	if strings.HasPrefix(p, home+string(os.PathSeparator)) {
+		return "~" + p[len(home):]
+	}
+	return p
+}
+
+func collectMarkdownFiles(root string) []string {
+	if root == "" {
+		return nil
+	}
+	var files []string
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if path != root && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "archive") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
+			files = append(files, path)
+		}
+		return nil
+	})
+	sort.Strings(files)
+	return files
+}

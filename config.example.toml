@@ -1,0 +1,60 @@
+# Configuração do marshell
+# Copie para ~/.config/marshell/config.toml (ou deixe o marshell criar automaticamente na primeira execução)
+
+# Diretório X: usado pelo agente de pesquisa para notas, planos e specs (.md)
+research_dir = "~/pesquisa"
+
+# Tecla para enviar o prompt no modo INSERT: "enter" (padrão), "ctrl+s" ou "ctrl+enter"
+submit_key = "enter"
+
+# Agente padrão ao iniciar (opcional; se vazio, usa o primeiro agente configurado)
+default_agent = "research"
+
+# Diretórios favoritos exibidos no picker Telescope (:dir ou Ctrl+p)
+favorite_dirs = [
+  "~/pesquisa",
+  "~/projetos",
+]
+
+# Definição dos subagentes
+# Placeholders disponíveis em args:
+#   {{prompt}}       -> texto enviado pelo usuário ou conteúdo/referência do dispatch
+#   {{context_file}} -> arquivo de contexto local da sessão/agente
+#   {{dir}}          -> diretório ativo (research_dir para role="research", work_dir para role="code")
+#   {{spec_file}}    -> caminho do arquivo .md quando invocado via :dispatch
+
+[[agents]]
+name = "research"
+role = "research"
+type = "cli"
+description = "Agente de pesquisa e planejamento em Markdown (Dir X)"
+command = "gemini"
+args = ["-p", "{{prompt}}"]
+context_path = "~/.local/share/marshell/contexts/research.md"
+
+[[agents]]
+name = "claude"
+role = "code"
+type = "cli"
+description = "Subagente de execução de código via Claude CLI (Dir Y)"
+command = "claude"
+args = ["-p", "{{prompt}}"]
+context_path = "~/.local/share/marshell/contexts/claude.md"
+
+[[agents]]
+name = "gemini"
+role = "code"
+type = "cli"
+description = "Subagente de execução de código via Gemini CLI (Dir Y)"
+command = "gemini"
+args = ["-p", "{{prompt}}"]
+context_path = "~/.local/share/marshell/contexts/gemini.md"
+
+[[agents]]
+name = "agy"
+role = "code"
+type = "cli"
+description = "Subagente de execução de código via Antigravity CLI (Dir Y)"
+command = "agy"
+args = ["{{prompt}}"]
+context_path = "~/.local/share/marshell/contexts/agy.md"
