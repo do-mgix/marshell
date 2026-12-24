@@ -153,32 +153,34 @@ Exibida na barra inferior em qualquer modo (incluindo o modo `CMD`/`AGENT`, a su
 | --- | --- |
 | `j` / `k` | Rola 1 linha para baixo / cima |
 | `Ctrl+d` / `Ctrl+u` | Meia página para baixo / cima |
-| `Ctrl+f` / `Ctrl+b` ou `PgDn` / `PgUp` | Página inteira para baixo / cima |
+| `PgDn` / `PgUp` ou `Ctrl+b` | Página inteira para baixo / cima |
 | `g` / `G` | Início / fim do buffer (retoma auto-scroll no streaming/logs) |
-| `/` e `n` / `N` | Busca no buffer e navegação entre ocorrências |
+| `Ctrl+f` e `n` / `N` | Busca no buffer e navegação entre ocorrências |
 | `Alt+w` | Cicla entre modo `CMD` (`NORMAL/INSERT - CMD`) e `AGENT` (`NORMAL/INSERT - AGENT`) |
 | `Alt+1`..`Alt+9` | Alterna entre sub-páginas abertas (`1/1 - [cmd]`) |
 | `Ctrl+t` | Abre uma nova sub-página vazia |
 | `Ctrl+w` | Fecha a sub-página atual (encerra o comando ou o agente de pesquisa em segundo plano dela) |
 | `i` | Entra em `INSERT - CMD` ou `INSERT - AGENT` (`Esc` volta; `↑`/`↓` navega histórico do terminal em `CMD`) |
-| `:` | Entra em `COMMAND` (comandos determinísticos da TUI) |
-| `Ctrl+p` | Abre o picker fuzzy Telescope de diretórios (`:dir`) |
+| `/` | Entra em `COMMAND` com autocompletion de comandos e argumentos (`Tab` completa, `↑`/`↓` navega) |
+| `/?` | Abre a ajuda completa com todos os comandos de `/` |
+| `Ctrl+p` | Abre o picker fuzzy Telescope de diretórios (`/dir`) |
+| `Ctrl+s` | Abre o picker fuzzy de sessões persistidas (`/session list`) |
 | `Ctrl+c` | Cancela o comando/agente ativo (`SIGTERM` → `SIGKILL` no process group) ou sai se ocioso |
 | `Esc` | Sai do modo atual / fecha picker fuzzy (sem fechar a sub-página ativa) |
 
-### Comandos `:` (TUI)
-- `:! <cmd>` — Atalho alternativo para executar `<cmd>` no `work_dir` atual (além da execução direta em `INSERT - CMD`), compartilhando o mesmo histórico do terminal (`$HISTFILE` / `~/.bash_history` / `~/.zsh_history` / `fish_history`).
-- `:help` / `:h` — Abre a ajuda em uma sub-página dedicada (não é exibida por padrão na inicialização).
-- `:dir [caminho]` — Troca `work_dir` (sem argumentos abre picker Telescope com favoritos, histórico recente e subdiretórios).
-- `:agent [nome]` — Alterna o agente ativo (sem argumentos abre picker fuzzy).
-- `:dispatch <agente> [arquivo.md]` — Despacha um `.md` do Dir X para um subagente rodando no Dir Y.
-- `:view [arquivo.md]` — Abre um `.md` no pager com renderização Glamour.
-- `:reset` — Rotaciona o `session_id` e arquiva o JSONL anterior (no `agy`) ou limpa/arquiva `context_path` (em outros agentes), sem chamar LLM.
-- `:session new [nome]` — Cria e ativa uma nova sessão JSONL em `~/.marshell/sessions/`. Quando criada sem nome, o título é gerado automaticamente como um resumo do prompt inicial (ou do spec no primeiro `:dispatch`).
-- `:session` / `:session list` — Abre picker fuzzy de sessões persistidas exibindo o título resumido (pesquisável por título, ID, agente ou diretório).
-- `:session load <id>` — Carrega diretamente uma sessão pelo ID.
-- `:session title <título>` (ou `:session rename <título>`) — Define ou altera manualmente o título da sessão ativa.
-- `:q` / `:quit` — Encerra o `marshell` limpando processos filhos ativos.
+### Comandos `/` (TUI com autocompletion)
+- `/?` / `/help` / `/h` — Abre a ajuda completa com todos os comandos possíveis de `/`.
+- `/dir [caminho]` — Troca `work_dir` (sem argumentos abre picker Telescope com favoritos, histórico recente e subdiretórios).
+- `/agent [nome]` — Alterna o agente ativo (sem argumentos abre picker fuzzy).
+- `/dispatch <agente> [arquivo.md]` — Despacha um `.md` de `~/.marshell/docs` para um subagente rodando no `work_dir`.
+- `/view [arquivo.md]` (ou `/open`) — Abre um `.md` em uma sub-página com renderização Glamour.
+- `/reset` — Rotaciona o `session_id` e arquiva o JSONL anterior (no `agy`) ou limpa/arquiva `context_path` (em outros agentes), sem chamar LLM.
+- `/session` / `/session list` — Abre picker fuzzy de sessões persistidas exibindo o título resumido (atalho `Ctrl+s`).
+- `/session new [nome]` — Cria e ativa uma nova sessão JSONL em `~/.marshell/sessions/`. Quando criada sem nome, o título é gerado automaticamente como um resumo do prompt inicial.
+- `/session load <id>` — Carrega diretamente uma sessão pelo ID.
+- `/session title <título>` (ou `/session rename <título>`) — Define ou altera manualmente o título da sessão ativa.
+- `/! <cmd>` — Atalho alternativo para executar `<cmd>` no `work_dir` atual (além da execução direta em `INSERT - CMD`), compartilhando o mesmo histórico do terminal (`$HISTFILE` / `~/.bash_history` / `~/.zsh_history` / `fish_history`).
+- `/quit` / `/q` / `/q!` — Encerra o `marshell` limpando processos filhos ativos.
 
 ---
 

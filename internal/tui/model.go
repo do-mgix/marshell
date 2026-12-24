@@ -162,10 +162,15 @@ type AppModel struct {
 	promptHistIdx      int
 	promptHistDraft    string
 
-	// Busca no buffer ativo (/ + n/N)
+	// Busca no buffer ativo (Ctrl+f + n/N)
 	searchQuery string
 	searchLines []int
 	searchIdx   int
+
+	// Autocompletion ao vivo no modo `/` (ModeCommand)
+	cmdCompletions  []CompletionItem
+	cmdCompIdx      int
+	cmdCompSelected bool
 
 	statusMsg string
 	errMsg    string
@@ -226,7 +231,7 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 
 	ci := textinput.New()
 	ci.CharLimit = 512
-	ci.Prompt = ":"
+	ci.Prompt = "/"
 	ci.Blur()
 
 	sp := spinner.New()
@@ -255,7 +260,7 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 		shellHistPath: shell.ResolveHistoryPath(),
 		shellHistIdx:  -1,
 		promptHistIdx: -1,
-		statusMsg:     "i=INSERT | Alt+w=CMD/AGENT | :=TUI | Ctrl+p=:dir | Alt+1..9 | Ctrl+t/w | :help",
+		statusMsg:     "i=INSERT | Alt+w=CMD/AGENT | /=comandos | /?=ajuda | Ctrl+f=buscar | Ctrl+p=/dir | Ctrl+s=/session | Alt+1..9 | Ctrl+t/w",
 	}
 	return m, nil
 }
@@ -682,9 +687,16 @@ func (m *AppModel) handleCtrlC() (tea.Model, tea.Cmd) {
 	return m, tea.Quit
 }
 
+func (m *AppModel) completionBoxHeight() int {
+	if m.mode != ModeCommand || len(m.cmdCompletions) == 0 {
+		return 0
+	}
+	return min(6, len(m.cmdCompletions))
+}
+
 func (m *AppModel) viewportHeightFor(tab *Tab) int {
 	// Base: 1 statusline + 1 bottomBar
-	reserved := 2
+	reserved := 2 + m.completionBoxHeight()
 	if m.showPromptBox() {
 		reserved += 5
 	}
@@ -752,7 +764,7 @@ func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+u":
 		vp.HalfPageUp()
 		m.syncActiveAutoScroll()
-	case "ctrl+f", "pgdown":
+	case "pgdown":
 		vp.PageDown()
 		m.syncActiveAutoScroll()
 	case "ctrl+b", "pgup":
@@ -768,10 +780,10 @@ func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.jumpSearch(1)
 	case "N":
 		m.jumpSearch(-1)
-	case "/":
+	case "ctrl+f":
 		m.mode = ModeSearch
 		m.errMsg = ""
-		m.cmdIn.Prompt = "/"
+		m.cmdIn.Prompt = "buscar: "
 		m.cmdIn.SetValue("")
 		m.cmdIn.Focus()
 		return m, textinput.Blink
@@ -786,17 +798,20 @@ func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.relayout()
 		m.promptIn.Focus()
 		return m, textarea.Blink
-	case ":":
+	case "/":
 		m.mode = ModeCommand
 		m.errMsg = ""
 		m.shellHistCache, _ = shell.LoadHistory(m.shellHistPath)
 		m.resetShellHistoryNav()
-		m.cmdIn.Prompt = ":"
+		m.cmdIn.Prompt = "/"
 		m.cmdIn.SetValue("")
 		m.cmdIn.Focus()
+		m.refreshCommandCompletions()
 		return m, textinput.Blink
 	case "ctrl+p":
 		return m, m.openDirPicker()
+	case "ctrl+s":
+		return m, m.openSessionPicker()
 	case "ctrl+t":
 		m.openEmptyTab()
 		return m, nil
@@ -993,22 +1008,82 @@ func (m *AppModel) updateCommand(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.cmdIn.Blur()
 		m.cmdIn.SetValue("")
 		m.resetShellHistoryNav()
+		m.clearCommandCompletions()
+		return m, nil
+	case "tab":
+		if len(m.cmdCompletions) > 0 {
+			if m.cmdCompSelected && m.cmdIn.Value() == m.cmdCompletions[m.cmdCompIdx].Insert && len(m.cmdCompletions) > 1 {
+				m.cmdCompIdx = (m.cmdCompIdx + 1) % len(m.cmdCompletions)
+			}
+			item := m.cmdCompletions[m.cmdCompIdx]
+			m.cmdIn.SetValue(item.Insert)
+			m.cmdIn.CursorEnd()
+			if strings.HasSuffix(item.Insert, " ") {
+				m.refreshCommandCompletions()
+			} else {
+				m.cmdCompSelected = true
+			}
+		}
+		return m, nil
+	case "shift+tab":
+		if len(m.cmdCompletions) > 0 {
+			m.cmdCompIdx = (m.cmdCompIdx - 1 + len(m.cmdCompletions)) % len(m.cmdCompletions)
+			item := m.cmdCompletions[m.cmdCompIdx]
+			m.cmdIn.SetValue(item.Insert)
+			m.cmdIn.CursorEnd()
+			m.cmdCompSelected = true
+		}
 		return m, nil
 	case "enter":
+		if m.cmdCompSelected && m.cmdCompIdx >= 0 && m.cmdCompIdx < len(m.cmdCompletions) {
+			item := m.cmdCompletions[m.cmdCompIdx]
+			if item.NeedsArg {
+				m.cmdIn.SetValue(item.Insert)
+				m.cmdIn.CursorEnd()
+				m.refreshCommandCompletions()
+				return m, nil
+			}
+			raw := item.Insert
+			m.mode = ModeNormal
+			m.cmdIn.Blur()
+			m.cmdIn.SetValue("")
+			m.resetShellHistoryNav()
+			m.clearCommandCompletions()
+			return m.executeCommand(raw)
+		}
 		raw := m.cmdIn.Value()
 		m.mode = ModeNormal
 		m.cmdIn.Blur()
 		m.cmdIn.SetValue("")
 		m.resetShellHistoryNav()
+		m.clearCommandCompletions()
 		return m.executeCommand(raw)
 	case "up", "ctrl+p":
 		if strings.HasPrefix(strings.TrimLeft(m.cmdIn.Value(), " \t"), "!") {
 			m.navigateShellHistory(-1)
 			return m, nil
 		}
+		if len(m.cmdCompletions) > 0 {
+			if !m.cmdCompSelected {
+				m.cmdCompIdx = len(m.cmdCompletions) - 1
+			} else {
+				m.cmdCompIdx = (m.cmdCompIdx - 1 + len(m.cmdCompletions)) % len(m.cmdCompletions)
+			}
+			m.cmdCompSelected = true
+			return m, nil
+		}
 	case "down", "ctrl+n":
 		if m.shellHistIdx >= 0 || strings.HasPrefix(strings.TrimLeft(m.cmdIn.Value(), " \t"), "!") {
 			m.navigateShellHistory(1)
+			return m, nil
+		}
+		if len(m.cmdCompletions) > 0 {
+			if !m.cmdCompSelected {
+				m.cmdCompIdx = 0
+			} else {
+				m.cmdCompIdx = (m.cmdCompIdx + 1) % len(m.cmdCompletions)
+			}
+			m.cmdCompSelected = true
 			return m, nil
 		}
 	}
@@ -1017,8 +1092,87 @@ func (m *AppModel) updateCommand(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	m.cmdIn, cmd = m.cmdIn.Update(msg)
 	if m.cmdIn.Value() != prev {
 		m.resetShellHistoryNav()
+		m.refreshCommandCompletions()
 	}
 	return m, cmd
+}
+
+func (m *AppModel) buildCompletionContext() CompletionContext {
+	ctx := CompletionContext{
+		Agents:        make([]string, 0, len(m.cfg.Agents)),
+		AgentDescs:    make(map[string]string, len(m.cfg.Agents)),
+		SessionTitles: make(map[string]string),
+	}
+	for _, a := range m.cfg.Agents {
+		ctx.Agents = append(ctx.Agents, a.Name)
+		ctx.AgentDescs[a.Name] = fmt.Sprintf("%s/%s — %s", a.Role, a.Mode, a.Description)
+	}
+	for _, f := range collectMarkdownFiles(m.session.Meta.ResearchDir, false) {
+		rel, err := filepath.Rel(m.session.Meta.ResearchDir, f)
+		if err != nil {
+			rel = filepath.Base(f)
+		}
+		ctx.MarkdownFiles = append(ctx.MarkdownFiles, rel)
+	}
+	if metas, err := m.sessions.List(); err == nil {
+		for _, meta := range metas {
+			ctx.SessionIDs = append(ctx.SessionIDs, meta.ID)
+			if meta.HasTitle() {
+				ctx.SessionTitles[meta.ID] = meta.DisplayTitle()
+			}
+		}
+	}
+	for _, c := range session.CollectDirectoryCandidates(m.cfg.FavoriteDirs, m.dirHistory.List(), m.session.Meta.WorkDir) {
+		ctx.Dirs = append(ctx.Dirs, shortenHome(c.Path))
+	}
+	return ctx
+}
+
+func (m *AppModel) refreshCommandCompletions() {
+	m.cmdCompletions = CompleteCommand(m.cmdIn.Value(), m.buildCompletionContext())
+	m.cmdCompIdx = 0
+	m.cmdCompSelected = false
+	m.relayout()
+}
+
+func (m *AppModel) clearCommandCompletions() {
+	m.cmdCompletions = nil
+	m.cmdCompIdx = 0
+	m.cmdCompSelected = false
+	m.relayout()
+}
+
+func (m *AppModel) renderCommandCompletions() string {
+	maxVis := m.completionBoxHeight()
+	if maxVis <= 0 {
+		return ""
+	}
+	start := 0
+	if m.cmdCompIdx >= maxVis {
+		start = m.cmdCompIdx - maxVis + 1
+	}
+	end := min(len(m.cmdCompletions), start+maxVis)
+	rowW := max(10, m.width)
+
+	var rows []string
+	for i := start; i < end; i++ {
+		item := m.cmdCompletions[i]
+		prefix := "  "
+		if i == m.cmdCompIdx {
+			prefix = "▸ "
+		}
+		line := prefix + item.Label
+		if item.Description != "" {
+			line += "  — " + item.Description
+		}
+		line = truncateRunes(line, rowW)
+		if i == m.cmdCompIdx {
+			rows = append(rows, m.styles.PickerSelected.Width(rowW).Render(line))
+		} else {
+			rows = append(rows, m.styles.CommandBar.Width(rowW).Render(line))
+		}
+	}
+	return strings.Join(rows, "\n")
 }
 
 func (m *AppModel) resetShellHistoryNav() {
@@ -2191,41 +2345,38 @@ func (m *AppModel) helpMarkdown() string {
 	if m.session.Meta.HasTitle() {
 		sessionDisplay = fmt.Sprintf("%s (`%s`)", m.session.Meta.DisplayTitle(), m.session.Meta.ID)
 	}
+	var cmdLines strings.Builder
+	for _, sp := range AllCommandSpecs() {
+		cmdLines.WriteString(fmt.Sprintf("- `%s` — %s\n", sp.Usage, sp.Description))
+	}
 	return fmt.Sprintf(`# marshell
 
 Orquestrador TUI de subagentes com separação explícita de diretórios:
 
 - **Sessão:** %s
-- **Dir X (Pesquisa):** `+"`%s`"+`
-- **Dir Y (Trabalho):** `+"`%s`"+`
+- **Pesquisa (.md):** `+"`%s`"+`
+- **Diretório atual (work_dir):** `+"`%s`"+`
 - **Agente ativo:** `+"`%s`"+`
 
 ## Atalhos (NORMAL)
 - `+"`j` / `k`"+` — rolar linha
 - `+"`Ctrl+d` / `Ctrl+u`"+` — meia página
-- `+"`Ctrl+f` / `Ctrl+b`"+` ou `+"`PgDn` / `PgUp`"+` — página inteira
+- `+"`PgDn` / `PgUp`"+` ou `+"`Ctrl+b`"+` — página inteira
 - `+"`g` / `G`"+` — início / fim
-- `+"`/`"+` — buscar no buffer (`+"`n` / `N`"+` próxima/anterior)
+- `+"`Ctrl+f`"+` — buscar no buffer (`+"`n` / `N`"+` próxima/anterior)
 - `+"`Alt+1`..`Alt+9`"+` — alternar sub-página (`+"`1/1 - [cmd]`"+`)
 - `+"`Ctrl+t`"+` — abrir nova sub-página vazia
-- `+"`Ctrl+w`"+` — fechar sub-página atual (encerra o comando dela se ativo)
+- `+"`Ctrl+w`"+` — fechar sub-página atual (encerra o comando ou pesquisa em segundo plano dela)
 - `+"`i`"+` — entrar em `+"`INSERT - CMD`"+` ou `+"`INSERT - AGENT`"+`
 - `+"`Alt+w`"+` — alternar entre modo `+"`CMD`"+` (comandos shell) e `+"`AGENT`"+` (prompts para subagentes)
-- `+"`:`"+` — entrar em `+"`COMMAND`"+` (comandos da TUI)
-- `+"`Ctrl+p`"+` — picker fuzzy Telescope (`+"`:dir`"+`)
-- `+"`Ctrl+c`"+` — cancela comando/agente ativo ou encerra o marshell
+- `+"`/`"+` — entrar em `+"`COMMAND`"+` com autocompletion (`+"`Tab`"+` completa, `+"`↑`/`↓`"+` navega)
+- `+"`/?`"+` — abrir esta ajuda
+- `+"`Ctrl+p`"+` — picker fuzzy Telescope (`+"`/dir`"+`)
+- `+"`Ctrl+s`"+` — picker fuzzy de sessões (`+"`/session list`"+`)
+- `+"`Ctrl+c`"+` — cancela comando/turno ativo ou encerra o marshell
 
-## Comandos determinísticos
-- `+"`:! <cmd>`"+` — executa comando shell no `+"`work_dir`"+` em sub-página persistente (histórico compartilhado com o terminal)
-- `+"`:dir [caminho]`"+` — troca `+"`work_dir`"+` (sem argumento abre picker Telescope)
-- `+"`:agent [nome]`"+` — alterna o agente ativo (sem argumento abre picker fuzzy)
-- `+"`:dispatch <agente> [arquivo.md]`"+` — envia um plano `+"`.md`"+` do Dir X para um subagente no Dir Y
-- `+"`:view [arquivo.md]`"+` — visualiza um `+"`.md`"+` de pesquisa em uma sub-página
-- `+"`:help`"+` — abre esta ajuda em uma sub-página
-- `+"`:reset`"+` — limpa/arquiva o contexto local sem chamar LLM
-- `+"`:session [new|list|load <id>|title <título>]`"+` — gerencia sessões persistidas em JSONL
-- `+"`:q` / `:quit`"+` — encerra com limpeza de processos filhos
-`, sessionDisplay, m.session.Meta.ResearchDir, m.session.Meta.WorkDir, m.activeAgentName())
+## Todos os comandos de `+"`/`"+`
+%s`, sessionDisplay, m.session.Meta.ResearchDir, m.session.Meta.WorkDir, m.activeAgentName(), cmdLines.String())
 }
 
 // --- View ---
@@ -2247,7 +2398,7 @@ func (m *AppModel) View() string {
 	tab := m.currentTab()
 	var parts []string
 	if tab.Kind == TabShell {
-		hdrText := fmt.Sprintf(":! %s   [%s]   %s   (Ctrl+w fecha)", tab.ShellCmd, shortenHome(tab.ShellDir), tab.ShellExitInfo)
+		hdrText := fmt.Sprintf("/! %s   [%s]   %s   (Ctrl+w fecha)", tab.ShellCmd, shortenHome(tab.ShellDir), tab.ShellExitInfo)
 		hdr := m.styles.OverlayHeader.Width(m.width).MaxHeight(1).Render(truncateRunes(hdrText, max(10, m.width-2)))
 		parts = append(parts, hdr)
 	} else if tab.Kind == TabDoc {
@@ -2271,7 +2422,11 @@ func (m *AppModel) View() string {
 		parts = append(parts, promptBox)
 	}
 
-	parts = append(parts, statusLine, bottomBar)
+	parts = append(parts, statusLine)
+	if comp := m.renderCommandCompletions(); comp != "" {
+		parts = append(parts, comp)
+	}
+	parts = append(parts, bottomBar)
 	return lipgloss.JoinVertical(lipgloss.Left, parts...)
 }
 
