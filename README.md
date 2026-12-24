@@ -126,7 +126,7 @@ args = ["-i", "{{prompt}}"]
 4. **Inspecionar resultado ou rodar servidores via sub-páginas (`:!cmd`):**
    - Rode `:! git status`, `:! go test ./...` ou um servidor de desenvolvimento (`:! npm run dev`).
    - Cada `:!cmd` abre uma sub-página persistente (`1/1 - [cmd]`) que permanece ativa no modo `NORMAL` com saída em **texto puro** e páginas crescendo em tempo real (`Página X/Y`).
-   - Navegue entre sub-páginas com `Ctrl+1`..`Ctrl+9` (ou `Alt+1`..`9` / `1`..`9`), abra uma tela vazia com `Ctrl+t` e feche a sub-página atual com `Ctrl+w`.
+   - Navegue entre sub-páginas com `Alt+1`..`Alt+9`, abra uma tela vazia com `Ctrl+t` e feche a sub-página atual com `Ctrl+w`.
 5. **Resetar contexto de forma segura (`:reset`):**
    - Com agentes `agy`, `:reset` **nunca apaga pastas globais como `~/.gemini`**: ele arquiva o JSONL atual em `~/.local/share/marshell/sessions/archive/` e rotaciona para um novo `session_id` limpo, sem chamar nenhum LLM.
 
@@ -149,7 +149,7 @@ Exibida na barra inferior em qualquer modo (incluindo a sub-página ativa `1/1 -
 | `Ctrl+f` / `Ctrl+b` ou `PgDn` / `PgUp` | Página inteira para baixo / cima |
 | `g` / `G` | Início / fim do buffer (retoma auto-scroll no streaming/logs) |
 | `/` e `n` / `N` | Busca no buffer e navegação entre ocorrências |
-| `Ctrl+1`..`Ctrl+9` (`Alt+1`..`9` ou `1`..`9`) | Alterna entre sub-páginas abertas (`1/1 - [cmd]`) |
+| `Alt+1`..`Alt+9` | Alterna entre sub-páginas abertas (`1/1 - [cmd]`) |
 | `Ctrl+t` | Abre uma nova sub-página vazia |
 | `Ctrl+w` | Fecha a sub-página atual (encerra o comando dela se estiver rodando) |
 | `i` | Entra em `INSERT` (foco no campo de prompt; `Esc` volta) |

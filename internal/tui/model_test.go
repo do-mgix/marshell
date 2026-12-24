@@ -628,15 +628,23 @@ func TestNoDefaultHelpAndPersistentCommandSubPages(t *testing.T) {
 		t.Fatalf("expected 2/2 - [pwd], len=%d active=%d cmd=%q", len(m.tabs), m.activeTab, m.currentTab().ShellCmd)
 	}
 
-	// 4. Navegação por Ctrl+1..Ctrl+9 (incluindo sequências CSI u e modifyOtherKeys).
+	// 4. Navegação exclusivamente por Alt+1..Alt+9 (sem Ctrl+1..9 nem dígitos soltos).
 	type rawCSISeq []byte
-	m.Update(rawCSISeq("\x1b[49;5u")) // Ctrl+1 via CSI u
-	if m.activeTab != 0 || m.currentTab().ShellCmd != "echo ok-tab-1" {
-		t.Fatalf("expected CSI u Ctrl+1 to focus tab 1, active=%d cmd=%q", m.activeTab, m.currentTab().ShellCmd)
+	m.Update(rawCSISeq("\x1b[49;5u")) // Ctrl+1 via CSI u não deve navegar
+	if m.activeTab != 1 {
+		t.Fatalf("expected Ctrl+1 ignored, active=%d", m.activeTab)
 	}
-	m.Update(rawCSISeq("\x1b[27;5;50~")) // Ctrl+2 via xterm modifyOtherKeys
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}}) // dígito solto não deve navegar
+	if m.activeTab != 1 {
+		t.Fatalf("expected bare digit '1' ignored, active=%d", m.activeTab)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}, Alt: true}) // Alt+1
+	if m.activeTab != 0 || m.currentTab().ShellCmd != "echo ok-tab-1" {
+		t.Fatalf("expected Alt+1 to focus tab 1, active=%d cmd=%q", m.activeTab, m.currentTab().ShellCmd)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}, Alt: true}) // Alt+2
 	if m.activeTab != 1 || m.currentTab().ShellCmd != "pwd" {
-		t.Fatalf("expected modifyOtherKeys Ctrl+2 to focus tab 2, active=%d cmd=%q", m.activeTab, m.currentTab().ShellCmd)
+		t.Fatalf("expected Alt+2 to focus tab 2, active=%d cmd=%q", m.activeTab, m.currentTab().ShellCmd)
 	}
 
 	// 5. Ctrl+w fecha a sub-página atual; fechar a última deixa tela vazia 1/1 - [vazio].

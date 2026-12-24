@@ -541,15 +541,6 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		default:
 			return m.updateNormal(msg)
 		}
-
-	default:
-		// Detecta Ctrl+1..Ctrl+9 entregues via CSI u / xterm modifyOtherKeys.
-		if !m.isPickerOverlay() && m.mode == ModeNormal {
-			if num, ok := parseCtrlDigitFromMsg(msg); ok {
-				m.selectTab(num)
-				return m, nil
-			}
-		}
 	}
 
 	return m, nil
@@ -703,7 +694,7 @@ func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		m.errMsg = ""
 	default:
-		if num, ok := parseTabJumpKey(msg.String(), true); ok {
+		if num, ok := parseAltDigitKey(msg.String()); ok {
 			m.selectTab(num)
 			return m, nil
 		}
@@ -1772,7 +1763,7 @@ Orquestrador TUI de subagentes com separação explícita de diretórios:
 - `+"`Ctrl+f` / `Ctrl+b`"+` ou `+"`PgDn` / `PgUp`"+` — página inteira
 - `+"`g` / `G`"+` — início / fim
 - `+"`/`"+` — buscar no buffer (`+"`n` / `N`"+` próxima/anterior)
-- `+"`Ctrl+1`..`Ctrl+9`"+` (ou `+"`Alt+1`..`9` / `1`..`9`"+`) — alternar sub-página (`+"`1/1 - [cmd]`"+`)
+- `+"`Alt+1`..`Alt+9`"+` — alternar sub-página (`+"`1/1 - [cmd]`"+`)
 - `+"`Ctrl+t`"+` — abrir nova sub-página vazia
 - `+"`Ctrl+w`"+` — fechar sub-página atual (encerra o comando dela se ativo)
 - `+"`i`"+` — entrar em `+"`INSERT`"+` (enviar prompt)
