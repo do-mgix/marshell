@@ -35,6 +35,23 @@ marshell -dir ~/projetos/meu-app
 marshell -config ~/.config/marshell/config.toml
 ```
 
+### Integração de `cd` real no terminal (Bash / Zsh / Fish)
+
+No Linux, um processo filho não pode alterar diretamente o diretório do shell pai ao encerrar. Para que trocas feitas com `Ctrl+p` / `:dir` apliquem um `cd` real no terminal onde o `marshell` foi executado, adicione uma linha ao seu shell:
+
+```bash
+# ~/.bashrc
+eval "$(marshell -shell-init bash)"
+
+# ~/.zshrc
+eval "$(marshell -shell-init zsh)"
+
+# ~/.config/fish/config.fish
+marshell -shell-init fish | source
+```
+
+Internamente, `Ctrl+p` / `:dir` também executa `os.Chdir` no processo do `marshell`, atualiza a statusline e faz `:! <cmd>` rodar diretamente no `work_dir` selecionado.
+
 ---
 
 ## Configuração (`~/.config/marshell/config.toml`)
@@ -137,7 +154,7 @@ Exibida na barra inferior em qualquer modo (incluindo o título resumido da sess
 | `Esc` | Fecha overlay ativo / volta do `:!cmd` ou `:view` para a conversa |
 
 ### Comandos `:`
-- `:! <cmd>` — Executa `<cmd>` via `sh -c` no diretório ativo em overlay paginado de texto puro.
+- `:! <cmd>` — Executa `<cmd>` via `sh -c` no `work_dir` atual em overlay paginado de texto puro.
 - `:dir [caminho]` — Troca `work_dir` (sem argumentos abre picker Telescope com favoritos, histórico recente e subdiretórios).
 - `:agent [nome]` — Alterna o agente ativo (sem argumentos abre picker fuzzy).
 - `:dispatch <agente> [arquivo.md]` — Despacha um `.md` do Dir X para um subagente rodando no Dir Y.

@@ -136,9 +136,10 @@ type AppModel struct {
 	streamRendered   string
 	streamLastRender time.Time
 
-	// Estado auxiliar para pickers e confirmação segura de work_dir
+	// Estado auxiliar para pickers, integração de cwd e confirmação segura de work_dir
 	pendingDispatchAgent string
 	pendingWorkDir       string
+	cwdFile              string
 
 	// Busca no buffer ativo (/ + n/N)
 	searchQuery string
@@ -180,6 +181,9 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 	histPath := filepath.Join(filepath.Dir(cfg.SessionsDir), "dir_history.json")
 	dirHistory := session.NewDirHistory(histPath)
 	_ = dirHistory.Record(startWorkDir)
+	if startWorkDir != "" {
+		_ = os.Chdir(startWorkDir)
+	}
 
 	runners := make(map[string]agent.AgentRunner, len(cfg.Agents))
 	for _, ac := range cfg.Agents {
@@ -229,6 +233,7 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 // Cleanup cancela quaisquer processos filhos ativos (subagentes ou :!cmd) e aguarda
 // brevemente o encerramento do process group para evitar processos órfãos ao sair.
 func (m *AppModel) Cleanup() {
+	m.persistCwdFile()
 	if m.agentCancel != nil {
 		m.agentCancel()
 		m.agentCancel = nil
@@ -287,6 +292,28 @@ func (m *AppModel) activeDir() string {
 		return m.session.Meta.ResearchDir
 	}
 	return m.session.Meta.WorkDir
+}
+
+// WorkDir retorna o diretório de trabalho atual (Dir Y).
+func (m *AppModel) WorkDir() string {
+	if m.session == nil {
+		return ""
+	}
+	return m.session.Meta.WorkDir
+}
+
+// SetCwdFile configura um arquivo onde o work_dir atual será gravado para integração
+// de `cd` com o shell pai (via wrapper `marshell -shell-init`).
+func (m *AppModel) SetCwdFile(path string) {
+	m.cwdFile = strings.TrimSpace(path)
+	m.persistCwdFile()
+}
+
+func (m *AppModel) persistCwdFile() {
+	if m.cwdFile == "" || m.session == nil || m.session.Meta.WorkDir == "" {
+		return
+	}
+	_ = os.WriteFile(m.cwdFile, []byte(m.session.Meta.WorkDir+"\n"), 0o600)
 }
 
 func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -715,7 +742,10 @@ func (m *AppModel) startShellCommand(command string) (tea.Model, tea.Cmd) {
 		m.shellCancel = nil
 	}
 
-	dir := m.activeDir()
+	dir := m.session.Meta.WorkDir
+	if dir == "" {
+		dir = m.activeDir()
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ch, err := m.shellExec.RunStream(ctx, dir, command)
 	if err != nil {
@@ -918,9 +948,17 @@ func (m *AppModel) applyWorkDir(target string) error {
 	if err != nil || !info.IsDir() {
 		return fmt.Errorf("diretório inválido: %s", target)
 	}
+	if err := os.Chdir(target); err != nil {
+		return fmt.Errorf("erro ao mudar diretório para %s: %w", target, err)
+	}
 	m.session.Meta.WorkDir = target
 	_ = m.dirHistory.Record(target)
 	_ = m.sessions.SaveMeta(m.session)
+	m.persistCwdFile()
+	if m.viewDocPath == "" && len(m.session.Messages) == 0 {
+		m.historyWidth = 0
+		m.refreshMainView(false)
+	}
 	return nil
 }
 
@@ -1323,7 +1361,11 @@ func (m *AppModel) loadSessionByID(id string) (tea.Model, tea.Cmd) {
 	}
 	m.session = s
 	if s.Meta.WorkDir != "" {
+		if info, err := os.Stat(s.Meta.WorkDir); err == nil && info.IsDir() {
+			_ = os.Chdir(s.Meta.WorkDir)
+		}
 		_ = m.dirHistory.Record(s.Meta.WorkDir)
+		m.persistCwdFile()
 	}
 	m.viewDocPath = ""
 	m.historyWidth = 0
@@ -1529,32 +1571,41 @@ func (m *AppModel) renderStatusLine() string {
 	}
 	agentBadge := agentStyle.Render(agentLabel)
 
-	dirDisplay := shortenHome(m.activeDir())
-	if m.overlay == OverlayShell {
-		dirDisplay = shortenHome(m.shellDir)
-	}
-	dirBadge := m.styles.DirBadge.Render(dirDisplay)
-
 	sep := m.styles.Dim.Render(" | ")
-
-	var leftParts []string
-	leftParts = append(leftParts, modeBadge, sep, agentBadge, sep, dirBadge)
-	if m.agentRunning {
-		leftParts = append(leftParts, sep, m.styles.StreamingBadge.Render(m.spin.View()+" stream"))
-	} else if m.shellRunning {
-		leftParts = append(leftParts, sep, m.styles.StreamingBadge.Render(m.spin.View()+" :!"))
-	}
-	left := lipgloss.JoinHorizontal(lipgloss.Center, leftParts...)
 
 	activeVP := m.viewport
 	if m.overlay == OverlayShell {
 		activeVP = m.shellView
 	}
 	pageBadge := m.styles.PageBadge.Render(FormatPage(ViewportPage(activeVP)))
-
 	right := lipgloss.JoinHorizontal(lipgloss.Center, sep, pageBadge)
+
+	// Calcula o orçamento disponível para dirBadge (preservando espaço para streaming e título da sessão).
+	var extraLeft string
+	if m.agentRunning {
+		extraLeft = lipgloss.JoinHorizontal(lipgloss.Center, sep, m.styles.StreamingBadge.Render(m.spin.View()+" stream"))
+	} else if m.shellRunning {
+		extraLeft = lipgloss.JoinHorizontal(lipgloss.Center, sep, m.styles.StreamingBadge.Render(m.spin.View()+" :!"))
+	}
+	baseLeft := lipgloss.JoinHorizontal(lipgloss.Center, modeBadge, sep, agentBadge)
+	hasTitle := m.overlay != OverlayShell && m.session != nil && m.session.Meta.HasTitle()
+	reservedTitle := 0
+	if hasTitle {
+		reservedTitle = 32
+	}
+	// Desconta separador + padding do dirBadge (3 + 2 = 5).
+	dirBudget := m.width - lipgloss.Width(baseLeft) - lipgloss.Width(extraLeft) - lipgloss.Width(right) - reservedTitle - 5
+
+	dirDisplay := m.formatStatusDir(dirBudget)
+	dirBadge := m.styles.DirBadge.Render(dirDisplay)
+
+	left := lipgloss.JoinHorizontal(lipgloss.Center, baseLeft, sep, dirBadge)
+	if extraLeft != "" {
+		left = lipgloss.JoinHorizontal(lipgloss.Center, left, extraLeft)
+	}
+
 	avail := m.width - lipgloss.Width(left) - lipgloss.Width(right)
-	if m.overlay != OverlayShell && m.session != nil && m.session.Meta.HasTitle() && avail >= 16 {
+	if hasTitle && avail >= 16 {
 		maxTitle := min(40, avail-6)
 		titleBadge := m.styles.SessionBadge.Render(truncateRunes(m.session.Meta.DisplayTitle(), maxTitle))
 		left = lipgloss.JoinHorizontal(lipgloss.Center, left, sep, titleBadge)
@@ -1565,6 +1616,42 @@ func (m *AppModel) renderStatusLine() string {
 	}
 	spacer := m.styles.StatusBar.Render(strings.Repeat(" ", gap))
 	return m.styles.StatusBar.Width(m.width).MaxHeight(1).Render(left + spacer + right)
+}
+
+func (m *AppModel) formatStatusDir(budget int) string {
+	if m.overlay == OverlayShell {
+		return compactPath(m.shellDir, budget)
+	}
+	if a := m.currentAgentConfig(); a != nil && a.Role == config.RoleResearch &&
+		m.session != nil && m.session.Meta.WorkDir != "" &&
+		filepath.Clean(m.session.Meta.WorkDir) != filepath.Clean(m.session.Meta.ResearchDir) {
+		rDisp := shortenHome(m.session.Meta.ResearchDir)
+		wDisp := shortenHome(m.session.Meta.WorkDir)
+		full := fmt.Sprintf("%s | Y:%s", rDisp, wDisp)
+		if budget <= 0 || len([]rune(full)) <= budget {
+			return full
+		}
+		// Compacta preservando o final dos caminhos quando a largura é limitada.
+		half := max(10, (budget-5)/2)
+		return fmt.Sprintf("%s | Y:%s", compactPath(m.session.Meta.ResearchDir, half), compactPath(m.session.Meta.WorkDir, half))
+	}
+	return compactPath(m.activeDir(), budget)
+}
+
+func compactPath(p string, maxLen int) string {
+	s := shortenHome(p)
+	r := []rune(s)
+	if maxLen <= 0 || len(r) <= maxLen {
+		return s
+	}
+	if maxLen <= 2 {
+		return "…"
+	}
+	tail := string(r[len(r)-(maxLen-1):])
+	if idx := strings.IndexRune(tail, filepath.Separator); idx > 0 && idx < len(tail)-1 {
+		return "…" + tail[idx:]
+	}
+	return "…" + tail
 }
 
 func (m *AppModel) renderBottomBar() string {
