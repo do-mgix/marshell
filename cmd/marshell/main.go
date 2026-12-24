@@ -13,7 +13,7 @@ import (
 )
 
 func main() {
-	cfgPath := flag.String("config", "", "caminho do arquivo config.toml (padrão: ~/.config/marshell/config.toml)")
+	cfgPath := flag.String("config", "", "caminho do arquivo config.toml (padrão: ~/.marshell/config.toml)")
 	workDir := flag.String("dir", "", "diretório inicial de trabalho (Dir Y)")
 	cwdFile := flag.String("cwd-file", "", "arquivo onde gravar o work_dir final para integração de cd com o shell pai")
 	shellInit := flag.String("shell-init", "", "imprime função wrapper de shell para cd real ao sair (bash, zsh ou fish)")

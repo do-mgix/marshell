@@ -6,8 +6,8 @@ TUI em Go para orquestração de subagentes LLM via CLI (com foco em **`agy` / A
 
 O `marshell` separa explicitamente dois contextos de execução:
 
-- **Dir X (`research_dir`) — Agente de Pesquisa (`role = "research"`):** focado em pesquisa web, síntese técnica, arquitetura e criação de especificações/planos em `.md`. Nunca altera código de projetos diretamente.
-  - **Isolamento automático (`GEMINI.md`):** na inicialização, o `marshell` garante a existência de um `GEMINI.md` mínimo em `research_dir` (sem sobrescrever caso você já tenha personalizado o arquivo) instruindo o `agy` a atuar exclusivamente como agente de pesquisa dentro do Dir X.
+- **Dir X (`research_dir`, padrão `~/.marshell/docs`) — Agente de Pesquisa (`role = "research"`):** focado em pesquisa web, síntese técnica, arquitetura e criação de especificações/planos em `.md` dentro de `~/.marshell/docs`, apontando para o caminho real (`work_dir`). Nunca altera código de projetos diretamente.
+  - **Isolamento automático (`GEMINI.md`):** na inicialização, o `marshell` garante a existência de um `GEMINI.md` mínimo em `~/.marshell/docs` (sem sobrescrever caso você já tenha personalizado o arquivo) instruindo o `agy` a atuar exclusivamente como agente de pesquisa.
 - **Dir Y (`work_dir`) — Agente Real / Execução (`role = "code"`):** subagentes de código (ex: `agy-code`) que rodam com `cmd.Dir = work_dir` no projeto alvo.
 - **Troca segura de diretório:** nenhum agente altera `work_dir` silenciosamente. Quando um agente emite `MARSHELL_SUGGEST_DIR: /caminho/alvo` (ou `@marshell:workdir /caminho/alvo`), a TUI exibe o prompt explícito `Mudar work_dir para <path>? [y/n]` e só atualiza estado/histórico após confirmação com `y`.
 
@@ -32,7 +32,7 @@ Para executar:
 marshell
 # ou especificando um diretório de trabalho (Dir Y) ou config customizado:
 marshell -dir ~/projetos/meu-app
-marshell -config ~/.config/marshell/config.toml
+marshell -config ~/.marshell/config.toml
 ```
 
 ### Integração de `cd` real no terminal (Bash / Zsh / Fish)
@@ -54,9 +54,15 @@ Internamente, `Ctrl+p` / `:dir` também executa `os.Chdir` no processo do `marsh
 
 ---
 
-## Configuração (`~/.config/marshell/config.toml`)
+## Configuração (`~/.marshell/config.toml`)
 
-Na primeira execução, o `marshell` cria `~/.config/marshell/config.toml` automaticamente a partir do modelo em [`config.example.toml`](config.example.toml).
+Todos os arquivos internos do `marshell` ficam centralizados em `~/.marshell/` (ou `$MARSHELL_HOME`):
+- `~/.marshell/config.toml` — configuração principal
+- `~/.marshell/docs/` — arquivos `.md` de pesquisa e `GEMINI.md` do agente `research`
+- `~/.marshell/sessions/` — sessões JSONL, `contexts/` e `archive/`
+- `~/.marshell/dir_history.json` — histórico recente de diretórios
+
+Na primeira execução, o `marshell` cria `~/.marshell/config.toml` automaticamente a partir do modelo em [`config.example.toml`](config.example.toml).
 
 ### Campos de `[[agents]]`
 - `name`: identificador usado em `:agent` e `:dispatch`.
@@ -79,12 +85,12 @@ Na primeira execução, o `marshell` cria `~/.config/marshell/config.toml` autom
 ### Exemplo prático com `agy`
 
 ```toml
-research_dir = "~/pesquisa"
+research_dir = "~/.marshell/docs"
 submit_key = "enter" # "enter" | "ctrl+s" | "ctrl+enter"
 default_agent = "research"
 
 favorite_dirs = [
-  "~/pesquisa",
+  "~/.marshell/docs",
   "~/marshell",
 ]
 
@@ -92,7 +98,7 @@ favorite_dirs = [
 name = "research"
 role = "research"
 mode = "stream"
-description = "Agente de pesquisa e planejamento em Markdown via agy (Dir X)"
+description = "Agente de pesquisa e planejamento em Markdown via agy (~/.marshell/docs)"
 command = "agy"
 # model = "gemini-4-neon-high" # opcional (veja: agy models)
 args = ["-p", "{{prompt}}"]
@@ -113,9 +119,9 @@ args = ["-i", "{{prompt}}"]
 
 ## Fluxo de Trabalho Completo
 
-1. **Pesquisar e planejar no Dir X (`research`):**
-   - Inicie o `marshell` (agente padrão `research`, rodando em `~/pesquisa` protegido pelo `GEMINI.md`).
-   - Pressione `i` para entrar em `INSERT`, envie seu prompt em streaming e gere um plano/spec (ex: `~/pesquisa/plano-auth.md`).
+1. **Pesquisar e planejar em `~/.marshell/docs` (`research`):**
+   - Inicie o `marshell` (agente padrão `research`, salvando seus `.md` em `~/.marshell/docs` protegido pelo `GEMINI.md`, enquanto a statusline exibe o caminho real do projeto atual).
+   - Pressione `i` para entrar em `INSERT`, envie seu prompt em streaming e gere um plano/spec (ex: `~/.marshell/docs/plano-auth.md`).
    - Use `:view` (picker fuzzy) ou `:view plano-auth.md` para ler o `.md` paginado no viewport.
 2. **Selecionar o projeto alvo (Dir Y):**
    - Pressione `Ctrl+p` (ou `:dir`) para abrir o picker Telescope e trocar `work_dir` instantaneamente.
@@ -128,7 +134,7 @@ args = ["-i", "{{prompt}}"]
    - Cada `:!cmd` abre uma sub-página persistente (`1/1 - [cmd]`) que permanece ativa no modo `NORMAL` com saída em **texto puro** e páginas crescendo em tempo real (`Página X/Y`).
    - Navegue entre sub-páginas com `Alt+1`..`Alt+9`, abra uma tela vazia com `Ctrl+t` e feche a sub-página atual com `Ctrl+w`.
 5. **Resetar contexto de forma segura (`:reset`):**
-   - Com agentes `agy`, `:reset` **nunca apaga pastas globais como `~/.gemini`**: ele arquiva o JSONL atual em `~/.local/share/marshell/sessions/archive/` e rotaciona para um novo `session_id` limpo, sem chamar nenhum LLM.
+   - Com agentes `agy`, `:reset` **nunca apaga pastas globais como `~/.gemini` ou `~/.marshell`**: ele arquiva o JSONL atual em `~/.marshell/sessions/archive/` e rotaciona para um novo `session_id` limpo, sem chamar nenhum LLM.
 
 ---
 
@@ -166,7 +172,7 @@ Exibida na barra inferior em qualquer modo (incluindo a sub-página ativa `1/1 -
 - `:dispatch <agente> [arquivo.md]` — Despacha um `.md` do Dir X para um subagente rodando no Dir Y.
 - `:view [arquivo.md]` — Abre um `.md` no pager com renderização Glamour.
 - `:reset` — Rotaciona o `session_id` e arquiva o JSONL anterior (no `agy`) ou limpa/arquiva `context_path` (em outros agentes), sem chamar LLM.
-- `:session new [nome]` — Cria e ativa uma nova sessão JSONL em `~/.local/share/marshell/sessions/`. Quando criada sem nome, o título é gerado automaticamente como um resumo do prompt inicial (ou do spec no primeiro `:dispatch`).
+- `:session new [nome]` — Cria e ativa uma nova sessão JSONL em `~/.marshell/sessions/`. Quando criada sem nome, o título é gerado automaticamente como um resumo do prompt inicial (ou do spec no primeiro `:dispatch`).
 - `:session` / `:session list` — Abre picker fuzzy de sessões persistidas exibindo o título resumido (pesquisável por título, ID, agente ou diretório).
 - `:session load <id>` — Carrega diretamente uma sessão pelo ID.
 - `:session title <título>` (ou `:session rename <título>`) — Define ou altera manualmente o título da sessão ativa.

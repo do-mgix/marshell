@@ -304,10 +304,13 @@ func TestAgentCommandSwitchAndPicker(t *testing.T) {
 func TestStatusLineFormatConsistent(t *testing.T) {
 	m, researchDir, workDir := newTestAppModel(t)
 	sl := m.renderStatusLine()
-	for _, want := range []string{"[NORMAL]", "research (research)", shortenHome(researchDir), "Página "} {
+	for _, want := range []string{"[NORMAL]", "research (research)", shortenHome(workDir), "Página "} {
 		if !strings.Contains(sl, want) {
 			t.Fatalf("expected %q in statusline %q", want, sl)
 		}
+	}
+	if strings.Contains(sl, researchDir) || strings.Contains(sl, "Y:") {
+		t.Fatalf("statusline should show only the real work_dir path, got %q", sl)
 	}
 
 	m.executeCommand(":agent claude")
@@ -433,10 +436,10 @@ func TestCtrlPRealChdirShellAndCwdFile(t *testing.T) {
 		t.Fatalf("expected cwdFile %q, got %q", targetDir, strings.TrimSpace(string(cwdBytes)))
 	}
 
-	// Verifica que statusline mostra o work_dir mesmo com agente research ativo.
+	// Verifica que statusline mostra apenas o caminho real (work_dir) mesmo com agente research ativo.
 	sl := m.renderStatusLine()
-	if !strings.Contains(sl, "Y:") || !strings.Contains(sl, "projectTarget") {
-		t.Fatalf("expected work_dir reflected in statusline, got %q", sl)
+	if !strings.Contains(sl, "projectTarget") || strings.Contains(sl, "Y:") {
+		t.Fatalf("expected only real work_dir reflected in statusline, got %q", sl)
 	}
 
 	// Verifica que :! pwd executa no work_dir escolhido (mesmo com research ativo).
@@ -447,6 +450,22 @@ func TestCtrlPRealChdirShellAndCwdFile(t *testing.T) {
 	defer m.Cleanup()
 	if m.currentTab().Kind != TabShell || m.currentTab().ShellDir != targetDir {
 		t.Fatalf("expected :! TabShell in %s, got kind=%v dir=%s", targetDir, m.currentTab().Kind, m.currentTab().ShellDir)
+	}
+
+	// Mesmo estando na TabShell, um novo Ctrl+p deve atualizar a etiqueta inferior imediatamente.
+	secondDir := filepath.Join(filepath.Dir(workDir), "projectSecond")
+	if err := os.MkdirAll(secondDir, 0o755); err != nil {
+		t.Fatalf("mkdir secondDir: %v", err)
+	}
+	m.cfg.FavoriteDirs = append(m.cfg.FavoriteDirs, secondDir)
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlP})
+	for _, r := range "projectSecond" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	slAfter := m.renderStatusLine()
+	if !strings.Contains(slAfter, "projectSecond") {
+		t.Fatalf("expected statusline badge updated immediately after Ctrl+p on TabShell, got %q", slAfter)
 	}
 }
 

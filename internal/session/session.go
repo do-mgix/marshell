@@ -337,7 +337,7 @@ func validateSafeResetTarget(targetPath string) (string, error) {
 		if cleanHome == clean {
 			return "", errors.New("recusado: context_path não pode apontar diretamente para o diretório HOME")
 		}
-		for _, protected := range []string{".gemini", ".config", ".local"} {
+		for _, protected := range []string{".gemini", ".config", ".local", ".marshell"} {
 			if clean == filepath.Join(cleanHome, protected) {
 				return "", fmt.Errorf("recusado: context_path não pode apagar pasta global %s", clean)
 			}

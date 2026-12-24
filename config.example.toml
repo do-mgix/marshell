@@ -1,9 +1,9 @@
 # Configuração do marshell
-# Copie para ~/.config/marshell/config.toml (ou deixe o marshell criar automaticamente na primeira execução)
+# Copie para ~/.marshell/config.toml (ou deixe o marshell criar automaticamente na primeira execução)
 
-# Diretório X: usado pelo agente de pesquisa para notas, planos e specs (.md)
+# Diretório do agente de pesquisa para notas, planos e specs (.md)
 # Um GEMINI.md mínimo é criado automaticamente neste diretório caso ainda não exista.
-research_dir = "~/pesquisa"
+research_dir = "~/.marshell/docs"
 
 # Tecla para enviar o prompt no modo INSERT: "enter" (padrão), "ctrl+s" ou "ctrl+enter"
 submit_key = "enter"
@@ -13,7 +13,7 @@ default_agent = "research"
 
 # Diretórios favoritos exibidos no picker Telescope (:dir ou Ctrl+p)
 favorite_dirs = [
-  "~/pesquisa",
+  "~/.marshell/docs",
   "~/projetos",
 ]
 
@@ -34,7 +34,7 @@ favorite_dirs = [
 name = "research"
 role = "research"
 mode = "stream"
-description = "Agente de pesquisa e planejamento em Markdown via agy (Dir X)"
+description = "Agente de pesquisa e planejamento em Markdown via agy (~/.marshell/docs)"
 command = "agy"
 # model = "gemini-4-neon-high" # opcional (veja opções em: agy models)
 args = ["-p", "{{prompt}}"]

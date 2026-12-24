@@ -28,6 +28,15 @@ func TestLoadAndDefaults(t *testing.T) {
 	if strings.HasPrefix(cfg.ResearchDir, "~") {
 		t.Fatalf("expected expanded research_dir, got %q", cfg.ResearchDir)
 	}
+	if !strings.HasSuffix(cfg.ResearchDir, filepath.Join(".marshell", "docs")) {
+		t.Fatalf("expected default research_dir ending in .marshell/docs, got %q", cfg.ResearchDir)
+	}
+	if !strings.HasSuffix(DefaultConfigPath(), filepath.Join(".marshell", "config.toml")) {
+		t.Fatalf("expected DefaultConfigPath ending in .marshell/config.toml, got %q", DefaultConfigPath())
+	}
+	if !strings.HasSuffix(cfg.SessionsDir, filepath.Join(".marshell", "sessions")) {
+		t.Fatalf("expected default sessions_dir ending in .marshell/sessions, got %q", cfg.SessionsDir)
+	}
 	if len(cfg.Agents) != 2 {
 		t.Fatalf("expected 2 default agy agents, got %d", len(cfg.Agents))
 	}
@@ -145,7 +154,7 @@ func TestEnsureDefaultConfigFile(t *testing.T) {
 
 func TestEnsureResearchInstructionsCreatesOnceAndPreservesCustom(t *testing.T) {
 	tmp := t.TempDir()
-	dirX := filepath.Join(tmp, "pesquisa")
+	dirX := filepath.Join(tmp, ".marshell", "docs")
 
 	created, path, err := EnsureResearchInstructions(dirX)
 	if err != nil {

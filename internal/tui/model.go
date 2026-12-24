@@ -960,7 +960,7 @@ func (m *AppModel) executeCommand(raw string) (tea.Model, tea.Cmd) {
 
 	case CmdView:
 		if cmd.FilePath == "" {
-			return m, m.openMarkdownPicker(OverlayViewPicker, "Visualizar arquivo .md (Dir X)")
+			return m, m.openMarkdownPicker(OverlayViewPicker, "Visualizar arquivo .md (~/.marshell/docs)")
 		}
 		return m.openMarkdownView(cmd.FilePath)
 
@@ -1903,26 +1903,8 @@ func (m *AppModel) renderStatusLine() string {
 }
 
 func (m *AppModel) formatStatusDir(budget int) string {
-	tab := m.currentTab()
-	if tab.Kind == TabShell && tab.ShellDir != "" {
-		return compactPath(tab.ShellDir, budget)
-	}
-	if a := m.currentAgentConfig(); a != nil && a.Role == config.RoleResearch &&
-		m.session != nil && m.session.Meta.WorkDir != "" &&
-		filepath.Clean(m.session.Meta.WorkDir) != filepath.Clean(m.session.Meta.ResearchDir) {
-		rDisp := shortenHome(m.session.Meta.ResearchDir)
-		wDisp := shortenHome(m.session.Meta.WorkDir)
-		full := fmt.Sprintf("%s | Y:%s", rDisp, wDisp)
-		if budget <= 0 || len([]rune(full)) <= budget {
-			return full
-		}
-		// Compacta preservando o diretório ativo por inteiro quando couber junto de Y:.
-		rLen := len([]rune(rDisp))
-		if budget-rLen-5 >= 14 {
-			return fmt.Sprintf("%s | Y:%s", rDisp, compactPath(m.session.Meta.WorkDir, budget-rLen-5))
-		}
-		half := max(10, (budget-5)/2)
-		return fmt.Sprintf("%s | Y:%s", compactPath(m.session.Meta.ResearchDir, half), compactPath(m.session.Meta.WorkDir, half))
+	if m.session != nil && m.session.Meta.WorkDir != "" {
+		return compactPath(m.session.Meta.WorkDir, budget)
 	}
 	return compactPath(m.activeDir(), budget)
 }

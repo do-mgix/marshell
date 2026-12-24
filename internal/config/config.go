@@ -18,15 +18,15 @@ const (
 	ModeInteractive = "interactive"
 )
 
-// ExampleConfigTOML é o conteúdo padrão usado para criar ~/.config/marshell/config.toml
+// ExampleConfigTOML é o conteúdo padrão usado para criar ~/.marshell/config.toml
 // automaticamente caso o arquivo ainda não exista.
-const ExampleConfigTOML = `# Configuração do marshell
-research_dir = "~/pesquisa"
+const ExampleConfigTOML = `# Configuração do marshell (~/.marshell/config.toml)
+research_dir = "~/.marshell/docs"
 submit_key = "enter"
 default_agent = "research"
 
 favorite_dirs = [
-  "~/pesquisa",
+  "~/.marshell/docs",
   "~/projetos",
 ]
 
@@ -34,7 +34,7 @@ favorite_dirs = [
 name = "research"
 role = "research"
 mode = "stream"
-description = "Agente de pesquisa e planejamento em Markdown via agy (Dir X)"
+description = "Agente de pesquisa e planejamento em Markdown via agy (~/.marshell/docs)"
 command = "agy"
 # model = "gemini-4-neon-high"
 args = ["-p", "{{prompt}}"]
@@ -49,15 +49,15 @@ command = "agy"
 args = ["-i", "{{prompt}}"]
 `
 
-// DefaultResearchInstructionsMD é o GEMINI.md mínimo criado no research_dir (Dir X)
+// DefaultResearchInstructionsMD é o GEMINI.md mínimo criado em research_dir (~/.marshell/docs)
 // caso ainda não exista, restringindo o agy ao papel de Agente de Pesquisa.
-const DefaultResearchInstructionsMD = `# Modo Pesquisa (marshell — Dir X)
+const DefaultResearchInstructionsMD = `# Modo Pesquisa (marshell — ~/.marshell/docs)
 
-Você está atuando exclusivamente como **Agente de Pesquisa** dentro do ` + "`research_dir`" + ` (Dir X) do ` + "`marshell`" + `.
+Você está atuando exclusivamente como **Agente de Pesquisa** dentro do diretório de pesquisa (` + "`research_dir`" + `, padrão ` + "`~/.marshell/docs`" + `) do ` + "`marshell`" + `.
 
 ## Regras obrigatórias
 1. Foque em pesquisa (incluindo pesquisa web quando necessário), síntese técnica, decisões de arquitetura e criação/edição de arquivos ` + "`.md`" + ` (planos, specs, RFCs e notas) **dentro deste diretório**.
-2. **Nunca edite código de projetos** fora deste diretório (` + "`research_dir`" + `). A implementação será despachada separadamente pelo usuário via ` + "`:dispatch`" + ` para um agente de código no ` + "`work_dir`" + ` (Dir Y).
+2. **Nunca edite código de projetos** fora deste diretório (` + "`research_dir`" + `). O caminho real do projeto atual está em ` + "`MARSHELL_WORK_DIR`" + `, e a implementação será despachada separadamente pelo usuário via ` + "`:dispatch`" + ` para um agente de código.
 3. Ao produzir planos ou especificações acionáveis, salve em arquivos ` + "`.md`" + ` claros e autocontidos neste diretório.
 4. Se identificar que a próxima etapa deve ocorrer em outro diretório de projeto, **não tente mudar o diretório por conta própria**; emita em uma linha isolada:
    ` + "`MARSHELL_SUGGEST_DIR: /caminho/do/projeto`" + `
@@ -86,28 +86,26 @@ type Config struct {
 	ConfigPath     string        `toml:"-"`
 }
 
-// DefaultConfigPath retorna o caminho padrão do arquivo de configuração (~/.config/marshell/config.toml).
-func DefaultConfigPath() string {
-	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
-		return filepath.Join(xdg, "marshell", "config.toml")
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return "config.toml"
-	}
-	return filepath.Join(home, ".config", "marshell", "config.toml")
-}
-
-// DefaultDataDir retorna o diretório padrão de dados locais (~/.local/share/marshell).
+// DefaultDataDir retorna o diretório raiz padrão do marshell (~/.marshell ou $MARSHELL_HOME).
 func DefaultDataDir() string {
-	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
-		return filepath.Join(xdg, "marshell")
+	if mh := strings.TrimSpace(os.Getenv("MARSHELL_HOME")); mh != "" {
+		return ExpandPath(mh)
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ".marshell"
 	}
-	return filepath.Join(home, ".local", "share", "marshell")
+	return filepath.Join(home, ".marshell")
+}
+
+// DefaultConfigPath retorna o caminho padrão do arquivo de configuração (~/.marshell/config.toml).
+func DefaultConfigPath() string {
+	return filepath.Join(DefaultDataDir(), "config.toml")
+}
+
+// DefaultResearchDir retorna o diretório padrão para os arquivos .md de pesquisa (~/.marshell/docs).
+func DefaultResearchDir() string {
+	return filepath.Join(DefaultDataDir(), "docs")
 }
 
 // ExpandPath expande o prefixo ~ para o diretório home do usuário e normaliza o caminho.
@@ -127,7 +125,7 @@ func ExpandPath(p string) string {
 	return filepath.Clean(p)
 }
 
-// EnsureDefaultConfigFile cria ~/.config/marshell/config.toml com a configuração de exemplo
+// EnsureDefaultConfigFile cria ~/.marshell/config.toml com a configuração de exemplo
 // caso ainda não exista. Retorna true se o arquivo foi criado agora.
 func EnsureDefaultConfigFile(path string) (bool, error) {
 	if path == "" {
@@ -203,7 +201,7 @@ func Load(path string) (*Config, error) {
 
 func (c *Config) normalizeAndValidate() error {
 	if strings.TrimSpace(c.ResearchDir) == "" {
-		c.ResearchDir = "~/pesquisa"
+		c.ResearchDir = DefaultResearchDir()
 	}
 	c.ResearchDir = ExpandPath(c.ResearchDir)
 
