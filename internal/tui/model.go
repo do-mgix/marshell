@@ -854,11 +854,17 @@ func (m *AppModel) openSessionPicker() tea.Cmd {
 		if meta.ID == m.session.Meta.ID {
 			tag += "*"
 		}
+		detail := fmt.Sprintf("%s • %s", shortenHome(meta.WorkDir), meta.UpdatedAt.Format("02/01 15:04"))
+		if meta.HasTitle() {
+			detail = fmt.Sprintf("%s • %s", meta.ID, detail)
+		} else {
+			detail = fmt.Sprintf("sem título • %s", detail)
+		}
 		items = append(items, PickerItem{
-			Label:  meta.ID,
+			Label:  meta.DisplayTitle(),
 			Value:  meta.ID,
 			Tag:    tag,
-			Detail: fmt.Sprintf("%s • %s", shortenHome(meta.WorkDir), meta.UpdatedAt.Format("02/01 15:04")),
+			Detail: detail,
 		})
 	}
 	m.overlay = OverlaySessionPicker
@@ -1284,11 +1290,25 @@ func (m *AppModel) handleSessionCommand(cmd Command) (tea.Model, tea.Cmd) {
 		m.historyWidth = 0
 		m.autoScroll = true
 		m.refreshMainView(true)
-		m.statusMsg = fmt.Sprintf("Nova sessão criada: %s", s.Meta.ID)
+		if s.Meta.HasTitle() {
+			m.statusMsg = fmt.Sprintf("Nova sessão criada: %q (%s)", s.Meta.DisplayTitle(), s.Meta.ID)
+		} else {
+			m.statusMsg = fmt.Sprintf("Nova sessão criada: %s", s.Meta.ID)
+		}
 		return m, nil
 
 	case "load":
 		return m.loadSessionByID(cmd.SessionID)
+
+	case "title":
+		if err := m.sessions.SetTitle(m.session, cmd.SessionTitle); err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		m.historyWidth = 0
+		m.refreshMainView(false)
+		m.statusMsg = fmt.Sprintf("Título da sessão atualizado: %q", m.session.Meta.Title)
+		return m, nil
 
 	default: // "list"
 		return m, m.openSessionPicker()
@@ -1309,7 +1329,11 @@ func (m *AppModel) loadSessionByID(id string) (tea.Model, tea.Cmd) {
 	m.historyWidth = 0
 	m.autoScroll = true
 	m.refreshMainView(false)
-	m.statusMsg = fmt.Sprintf("Sessão %s carregada (%d mensagens).", s.Meta.ID, len(s.Messages))
+	if s.Meta.HasTitle() {
+		m.statusMsg = fmt.Sprintf("Sessão %q (%s) carregada (%d mensagens).", s.Meta.DisplayTitle(), s.Meta.ID, len(s.Messages))
+	} else {
+		m.statusMsg = fmt.Sprintf("Sessão %s carregada (%d mensagens).", s.Meta.ID, len(s.Messages))
+	}
 	return m, nil
 }
 
@@ -1387,6 +1411,9 @@ func (m *AppModel) buildConversationMarkdown() string {
 		return m.welcomeMarkdown()
 	}
 	var sb strings.Builder
+	if m.session.Meta.HasTitle() {
+		sb.WriteString(fmt.Sprintf("# %s\n\n", m.session.Meta.DisplayTitle()))
+	}
 	for i, msg := range m.session.Messages {
 		if i > 0 {
 			sb.WriteString("\n\n---\n\n")
@@ -1405,11 +1432,15 @@ func (m *AppModel) buildConversationMarkdown() string {
 }
 
 func (m *AppModel) welcomeMarkdown() string {
+	sessionDisplay := fmt.Sprintf("`%s`", m.session.Meta.ID)
+	if m.session.Meta.HasTitle() {
+		sessionDisplay = fmt.Sprintf("%s (`%s`)", m.session.Meta.DisplayTitle(), m.session.Meta.ID)
+	}
 	return fmt.Sprintf(`# marshell
 
 Orquestrador TUI de subagentes com separação explícita de diretórios:
 
-- **Sessão:** `+"`%s`"+`
+- **Sessão:** %s
 - **Dir X (Pesquisa):** `+"`%s`"+`
 - **Dir Y (Trabalho):** `+"`%s`"+`
 - **Agente ativo:** `+"`%s`"+`
@@ -1432,9 +1463,9 @@ Orquestrador TUI de subagentes com separação explícita de diretórios:
 - `+"`:dispatch <agente> [arquivo.md]`"+` — envia um plano `+"`.md`"+` do Dir X para um subagente no Dir Y
 - `+"`:view [arquivo.md]`"+` — visualiza um `+"`.md`"+` de pesquisa no pager
 - `+"`:reset`"+` — limpa/arquiva o contexto local sem chamar LLM
-- `+"`:session [new|list|load <id>]`"+` — gerencia sessões persistidas em JSONL
+- `+"`:session [new|list|load <id>|title <título>]`"+` — gerencia sessões persistidas em JSONL
 - `+"`:q` / `:quit`"+` — encerra com limpeza de processos filhos
-`, m.session.Meta.ID, m.session.Meta.ResearchDir, m.session.Meta.WorkDir, m.activeAgentName())
+`, sessionDisplay, m.session.Meta.ResearchDir, m.session.Meta.WorkDir, m.activeAgentName())
 }
 
 // --- View ---
@@ -1522,6 +1553,12 @@ func (m *AppModel) renderStatusLine() string {
 	pageBadge := m.styles.PageBadge.Render(FormatPage(ViewportPage(activeVP)))
 
 	right := lipgloss.JoinHorizontal(lipgloss.Center, sep, pageBadge)
+	avail := m.width - lipgloss.Width(left) - lipgloss.Width(right)
+	if m.overlay != OverlayShell && m.session != nil && m.session.Meta.HasTitle() && avail >= 16 {
+		maxTitle := min(40, avail-6)
+		titleBadge := m.styles.SessionBadge.Render(truncateRunes(m.session.Meta.DisplayTitle(), maxTitle))
+		left = lipgloss.JoinHorizontal(lipgloss.Center, left, sep, titleBadge)
+	}
 	gap := m.width - lipgloss.Width(left) - lipgloss.Width(right)
 	if gap < 0 {
 		gap = 0

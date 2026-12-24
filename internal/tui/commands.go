@@ -28,9 +28,10 @@ type Command struct {
 	DirPath       string
 	AgentName     string
 	FilePath      string
-	SessionAction string // "new" | "list" | "load"
+	SessionAction string // "new" | "list" | "load" | "title"
 	SessionID     string
 	SessionName   string
+	SessionTitle  string
 }
 
 // ParseCommand analisa deterministicamente uma linha de comando do modo : (com ou sem prefixo ':').
@@ -127,16 +128,13 @@ func ParseCommand(input string) (Command, error) {
 		sub := strings.ToLower(args[0])
 		switch sub {
 		case "new":
-			if len(args) > 2 {
-				return Command{}, errors.New("uso: :session new [nome]")
-			}
 			cmd := Command{
 				Kind:          CmdSession,
 				Raw:           raw,
 				SessionAction: "new",
 			}
-			if len(args) == 2 {
-				cmd.SessionName = args[1]
+			if len(args) >= 2 {
+				cmd.SessionName = strings.Join(args[1:], " ")
 			}
 			return cmd, nil
 		case "list":
@@ -158,8 +156,18 @@ func ParseCommand(input string) (Command, error) {
 				SessionAction: "load",
 				SessionID:     args[1],
 			}, nil
+		case "title", "rename":
+			if len(args) < 2 {
+				return Command{}, errors.New("uso: :session title <título>")
+			}
+			return Command{
+				Kind:          CmdSession,
+				Raw:           raw,
+				SessionAction: "title",
+				SessionTitle:  strings.Join(args[1:], " "),
+			}, nil
 		default:
-			return Command{}, fmt.Errorf("subcomando de sessão desconhecido %q (use new, list ou load <id>)", sub)
+			return Command{}, fmt.Errorf("subcomando de sessão desconhecido %q (use new, list, load <id> ou title <título>)", sub)
 		}
 
 	case "view", "open":

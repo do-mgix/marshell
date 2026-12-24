@@ -150,9 +150,7 @@ func (p *PickerModel) View(width, height int, styles Styles) string {
 			if item.Detail != "" {
 				line += "  " + item.Detail
 			}
-			if len(line) > innerW {
-				line = line[:max(0, innerW-1)] + "…"
-			}
+			line = truncateRunes(line, innerW)
 			if i == p.Cursor {
 				rows = append(rows, styles.PickerSelected.Width(innerW).Render(line))
 			} else {

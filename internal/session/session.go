@@ -48,11 +48,28 @@ func (m Message) EffectiveRole() string {
 type SessionMeta struct {
 	ID          string    `json:"id"`
 	Name        string    `json:"name,omitempty"`
+	Title       string    `json:"title,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
 	ResearchDir string    `json:"research_dir"`
 	WorkDir     string    `json:"work_dir"`
 	ActiveAgent string    `json:"active_agent"`
+}
+
+// HasTitle indica se a sessão possui um título definido (gerado do prompt inicial ou nomeado).
+func (m SessionMeta) HasTitle() bool {
+	return strings.TrimSpace(m.Title) != "" || strings.TrimSpace(m.Name) != ""
+}
+
+// DisplayTitle retorna o título legível da sessão, com fallback para Name e ID.
+func (m SessionMeta) DisplayTitle() string {
+	if t := strings.TrimSpace(m.Title); t != "" {
+		return t
+	}
+	if n := strings.TrimSpace(m.Name); n != "" {
+		return n
+	}
+	return m.ID
 }
 
 type Session struct {
@@ -118,10 +135,12 @@ func (m *Manager) NewNamed(name, researchDir, workDir, activeAgent string) (*Ses
 	if slug != "" {
 		id = fmt.Sprintf("%s-%s-%s", slug, stamp, randomHex(2))
 	}
+	cleanName := strings.TrimSpace(name)
 	s := &Session{
 		Meta: SessionMeta{
 			ID:          id,
-			Name:        strings.TrimSpace(name),
+			Name:        cleanName,
+			Title:       NormalizeTitle(cleanName),
 			CreatedAt:   now,
 			UpdatedAt:   now,
 			ResearchDir: researchDir,
@@ -145,7 +164,22 @@ func (m *Manager) SaveMeta(s *Session) error {
 	return m.appendRecord(s.Meta.ID, jsonlRecord{Type: "meta", Meta: &s.Meta})
 }
 
+// SetTitle define manualmente o título da sessão e persiste os metadados atualizados.
+func (m *Manager) SetTitle(s *Session, title string) error {
+	if s == nil {
+		return errors.New("sessão nula")
+	}
+	clean := NormalizeTitle(title)
+	if clean == "" {
+		return errors.New("título da sessão vazio")
+	}
+	s.Meta.Title = clean
+	return m.SaveMeta(s)
+}
+
 // AppendMessage adiciona uma mensagem na sessão em memória e grava em JSONL.
+// Se a sessão ainda não possuir título e a mensagem for o prompt inicial do usuário,
+// gera automaticamente um resumo curto e o persiste nos metadados.
 func (m *Manager) AppendMessage(s *Session, msg Message) error {
 	if s == nil {
 		return errors.New("sessão nula")
@@ -160,6 +194,14 @@ func (m *Manager) AppendMessage(s *Session, msg Message) error {
 		msg.Role = msg.Sender
 	}
 	msg.Sender = "" // serializa de forma limpa com campo canônico "role"
+
+	if msg.EffectiveRole() == RoleUser && strings.TrimSpace(s.Meta.Title) == "" {
+		if n := NormalizeTitle(s.Meta.Name); n != "" {
+			s.Meta.Title = n
+		} else if summary := SummarizePrompt(msg.Content); summary != "" {
+			s.Meta.Title = summary
+		}
+	}
 
 	s.Messages = append(s.Messages, msg)
 	s.Meta.UpdatedAt = msg.Timestamp
@@ -218,6 +260,22 @@ func (m *Manager) Load(id string) (*Session, error) {
 	}
 	if s.Meta.ID == "" {
 		s.Meta.ID = id
+	}
+	// Compatibilidade com sessões JSONL antigas sem campo title:
+	// deriva o título do Name ou do primeiro prompt do usuário.
+	if strings.TrimSpace(s.Meta.Title) == "" {
+		if n := NormalizeTitle(s.Meta.Name); n != "" {
+			s.Meta.Title = n
+		} else {
+			for _, msg := range s.Messages {
+				if msg.EffectiveRole() == RoleUser {
+					if summary := SummarizePrompt(msg.Content); summary != "" {
+						s.Meta.Title = summary
+					}
+					break
+				}
+			}
+		}
 	}
 	return s, nil
 }

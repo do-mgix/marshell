@@ -116,10 +116,10 @@ args = ["-i", "{{prompt}}"]
 ## Atalhos e Comandos Determinísticos
 
 ### Statusline
-Exibida na barra inferior em qualquer modo:
+Exibida na barra inferior em qualquer modo (incluindo o título resumido da sessão quando houver espaço):
 
 ```text
-[MODO] | agente (role) | dir ativo | Página X/Y
+[MODO] | agente (role) | dir ativo | título da sessão | Página X/Y
 ```
 
 ### Modo `NORMAL` (estilo Vim)
@@ -143,9 +143,10 @@ Exibida na barra inferior em qualquer modo:
 - `:dispatch <agente> [arquivo.md]` — Despacha um `.md` do Dir X para um subagente rodando no Dir Y.
 - `:view [arquivo.md]` — Abre um `.md` no pager com renderização Glamour.
 - `:reset` — Rotaciona o `session_id` e arquiva o JSONL anterior (no `agy`) ou limpa/arquiva `context_path` (em outros agentes), sem chamar LLM.
-- `:session new [nome]` — Cria e ativa uma nova sessão JSONL em `~/.local/share/marshell/sessions/`.
-- `:session` / `:session list` — Abre picker fuzzy de sessões persistidas para recarregar no viewport.
+- `:session new [nome]` — Cria e ativa uma nova sessão JSONL em `~/.local/share/marshell/sessions/`. Quando criada sem nome, o título é gerado automaticamente como um resumo do prompt inicial (ou do spec no primeiro `:dispatch`).
+- `:session` / `:session list` — Abre picker fuzzy de sessões persistidas exibindo o título resumido (pesquisável por título, ID, agente ou diretório).
 - `:session load <id>` — Carrega diretamente uma sessão pelo ID.
+- `:session title <título>` (ou `:session rename <título>`) — Define ou altera manualmente o título da sessão ativa.
 - `:q` / `:quit` — Encerra o `marshell` limpando processos filhos ativos.
 
 ---

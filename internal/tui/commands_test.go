@@ -104,6 +104,30 @@ func TestParseCommandValid(t *testing.T) {
 			},
 		},
 		{
+			input: `:session new sprint auth v2`,
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdSession || cmd.SessionAction != "new" || cmd.SessionName != "sprint auth v2" {
+					t.Fatalf("unexpected session new multi-word cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: ":session title Refatoração da API de Auth",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdSession || cmd.SessionAction != "title" || cmd.SessionTitle != "Refatoração da API de Auth" {
+					t.Fatalf("unexpected session title cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: `:session rename "Sessão de Pesquisa"`,
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdSession || cmd.SessionAction != "title" || cmd.SessionTitle != "Sessão de Pesquisa" {
+					t.Fatalf("unexpected session rename cmd: %+v", cmd)
+				}
+			},
+		},
+		{
 			input: ":session load sess-123",
 			check: func(t *testing.T, cmd Command) {
 				if cmd.Kind != CmdSession || cmd.SessionAction != "load" || cmd.SessionID != "sess-123" {
@@ -148,6 +172,7 @@ func TestParseCommandErrors(t *testing.T) {
 		":!   ",
 		":dispatch",
 		":session load",
+		":session title",
 		":session foo",
 		":reset extra",
 		":agent a b",

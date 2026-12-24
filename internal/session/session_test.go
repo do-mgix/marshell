@@ -222,3 +222,180 @@ func TestDirHistoryAndCandidates(t *testing.T) {
 		t.Fatalf("missing expected candidates in %+v", cands)
 	}
 }
+
+func TestSummarizePrompt(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "pergunta simples",
+			input: "como configurar TLS no Nginx?",
+			want:  "Como configurar TLS no Nginx?",
+		},
+		{
+			name:  "saudacao e cortesia",
+			input: "Olá! Por favor, implemente autenticação OAuth2 em Go. Depois crie testes.",
+			want:  "Implemente autenticação OAuth2 em Go",
+		},
+		{
+			name:  "markdown e link",
+			input: "## Refatorar **módulo** `session.go` conforme [RFC](https://example.com/rfc)\n\nDetalhes abaixo.",
+			want:  "Refatorar módulo session.go conforme RFC",
+		},
+		{
+			name:  "extensao e versao nao cortam frase",
+			input: "Corrigir bug em internal/tui/model.go na versão v1.2 do marshell.",
+			want:  "Corrigir bug em internal/tui/model.go na versão v1.2 do…",
+		},
+		{
+			name:  "ignora bloco de codigo quando ha texto",
+			input: "Analise o erro abaixo no parser:\n```go\nfunc broken() {}\n```",
+			want:  "Analise o erro abaixo no parser",
+		},
+		{
+			name:  "fallback para bloco de codigo",
+			input: "```go\nfunc main() {\n\tfmt.Println(\"ok\")\n}\n```",
+			want:  "Func main() {",
+		},
+		{
+			name:  "dispatch com heading",
+			input: "[dispatch -> agy-code | spec: ~/pesquisa/plano-api.md]\n\nExecute o plano/spec descrito em `/tmp/plano-api.md` no diretório `/tmp/work`.\n\n---\n\n# Plano API REST\nCriar endpoint /health",
+			want:  "Dispatch: Plano API REST",
+		},
+		{
+			name:  "dispatch sem conteudo cai para nome do arquivo",
+			input: "[dispatch -> agy-code | spec: ~/pesquisa/plano-api.md]\n\nExecute o plano/spec descrito em `/tmp/plano-api.md`.\n\n---\n",
+			want:  "Dispatch: plano-api.md",
+		},
+		{
+			name:  "vazio",
+			input: "   \n\t  ",
+			want:  "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SummarizePrompt(tc.input)
+			if got != tc.want {
+				t.Fatalf("SummarizePrompt(%q)\n got: %q\nwant: %q", tc.input, got, tc.want)
+			}
+			if len([]rune(got)) > DefaultMaxTitleRunes {
+				t.Fatalf("title exceeded max runes (%d): %q", DefaultMaxTitleRunes, got)
+			}
+		})
+	}
+}
+
+func TestSessionAutoTitleFromInitialPromptAndLegacyLoad(t *testing.T) {
+	tmp := t.TempDir()
+	mgr, err := NewManager(filepath.Join(tmp, "sessions"))
+	if err != nil {
+		t.Fatalf("NewManager error: %v", err)
+	}
+
+	// 1. Sessão sem nome inicia sem título e gera resumo a partir do primeiro prompt do usuário.
+	s, err := mgr.New("/tmp/research", "/tmp/work", "research")
+	if err != nil {
+		t.Fatalf("New error: %v", err)
+	}
+	if s.Meta.HasTitle() || s.Meta.DisplayTitle() != s.Meta.ID {
+		t.Fatalf("expected untitled session initially, got meta=%+v", s.Meta)
+	}
+
+	// Mensagem de sistema não define título.
+	if err := mgr.AppendMessage(s, Message{Role: RoleSystem, Agent: "research", Content: "aviso interno"}); err != nil {
+		t.Fatalf("AppendMessage system error: %v", err)
+	}
+	if s.Meta.HasTitle() {
+		t.Fatalf("system message must not set title, got %q", s.Meta.Title)
+	}
+
+	// Primeiro prompt do usuário gera e persiste o título.
+	if err := mgr.AppendMessage(s, Message{
+		Role:    RoleUser,
+		Agent:   "research",
+		Dir:     "/tmp/research",
+		Content: "Olá, implemente os títulos das sessões com resumo do prompt inicial.",
+	}); err != nil {
+		t.Fatalf("AppendMessage user 1 error: %v", err)
+	}
+	firstTitle := s.Meta.Title
+	if firstTitle == "" || !strings.Contains(firstTitle, "títulos das sessões") {
+		t.Fatalf("unexpected generated title: %q", firstTitle)
+	}
+
+	// Segundo prompt do usuário não sobrescreve o título inicial.
+	if err := mgr.AppendMessage(s, Message{
+		Role:    RoleUser,
+		Agent:   "research",
+		Dir:     "/tmp/research",
+		Content: "Outro assunto completamente diferente",
+	}); err != nil {
+		t.Fatalf("AppendMessage user 2 error: %v", err)
+	}
+	if s.Meta.Title != firstTitle {
+		t.Fatalf("subsequent prompt overwrote title: got %q want %q", s.Meta.Title, firstTitle)
+	}
+
+	loaded, err := mgr.Load(s.Meta.ID)
+	if err != nil {
+		t.Fatalf("Load error: %v", err)
+	}
+	if loaded.Meta.Title != firstTitle {
+		t.Fatalf("persisted title mismatch: got %q want %q", loaded.Meta.Title, firstTitle)
+	}
+
+	// SetTitle atualiza manualmente e persiste.
+	if err := mgr.SetTitle(s, "  Título   Customizado\nManual "); err != nil {
+		t.Fatalf("SetTitle error: %v", err)
+	}
+	reloaded, err := mgr.Load(s.Meta.ID)
+	if err != nil {
+		t.Fatalf("reload error: %v", err)
+	}
+	if reloaded.Meta.Title != "Título Customizado Manual" {
+		t.Fatalf("expected custom title persisted, got %q", reloaded.Meta.Title)
+	}
+
+	// RotateSession em sessão sem Name limpa o título automático para o próximo ciclo.
+	_, rotated, err := mgr.RotateSession(reloaded)
+	if err != nil {
+		t.Fatalf("RotateSession error: %v", err)
+	}
+	if rotated.Meta.HasTitle() {
+		t.Fatalf("expected rotated unnamed session to start untitled, got %q", rotated.Meta.Title)
+	}
+
+	// 2. Sessão nomeada explicitamente preserva o nome como título mesmo após prompt.
+	named, err := mgr.NewNamed("sprint-auth", "/tmp/research", "/tmp/work", "research")
+	if err != nil {
+		t.Fatalf("NewNamed error: %v", err)
+	}
+	if named.Meta.Title != "sprint-auth" {
+		t.Fatalf("expected named session title sprint-auth, got %q", named.Meta.Title)
+	}
+	if err := mgr.AppendMessage(named, Message{Role: RoleUser, Agent: "research", Content: "prompt qualquer"}); err != nil {
+		t.Fatalf("AppendMessage named error: %v", err)
+	}
+	if named.Meta.Title != "sprint-auth" {
+		t.Fatalf("expected explicit session name preserved, got %q", named.Meta.Title)
+	}
+
+	// 3. Compatibilidade retroativa: JSONL legado sem campo "title" deriva título do 1º prompt.
+	legacyID := "20261224-100000-legacy"
+	legacyJSONL := `{"type":"meta","meta":{"id":"20261224-100000-legacy","created_at":"2026-12-24T10:00:00Z","updated_at":"2026-12-24T10:00:00Z","research_dir":"/tmp/r","work_dir":"/tmp/w","active_agent":"research"}}` + "\n" +
+		`{"type":"message","message":{"id":"m1","timestamp":"2026-12-24T10:00:05Z","role":"user","agent":"research","content":"Investigar vazamento de memória no worker"}}` + "\n"
+	if err := os.WriteFile(filepath.Join(mgr.SessionsDir(), legacyID+".jsonl"), []byte(legacyJSONL), 0o644); err != nil {
+		t.Fatalf("write legacy jsonl: %v", err)
+	}
+	legacy, err := mgr.Load(legacyID)
+	if err != nil {
+		t.Fatalf("Load legacy error: %v", err)
+	}
+	if legacy.Meta.Title != "Investigar vazamento de memória no worker" {
+		t.Fatalf("expected derived legacy title, got %q", legacy.Meta.Title)
+	}
+}
