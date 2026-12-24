@@ -13,6 +13,9 @@ import (
 const (
 	RoleResearch = "research"
 	RoleCode     = "code"
+
+	ModeStream      = "stream"
+	ModeInteractive = "interactive"
 )
 
 // ExampleConfigTOML é o conteúdo padrão usado para criar ~/.config/marshell/config.toml
@@ -30,7 +33,7 @@ favorite_dirs = [
 [[agents]]
 name = "research"
 role = "research"
-type = "cli"
+mode = "stream"
 description = "Agente de pesquisa e planejamento em Markdown (Dir X)"
 command = "gemini"
 args = ["-p", "{{prompt}}"]
@@ -39,17 +42,26 @@ context_path = "~/.local/share/marshell/contexts/research.md"
 [[agents]]
 name = "claude"
 role = "code"
-type = "cli"
-description = "Subagente de execução de código via Claude CLI (Dir Y)"
+mode = "stream"
+description = "Subagente de código via Claude CLI em streaming (Dir Y)"
 command = "claude"
 args = ["-p", "{{prompt}}"]
 context_path = "~/.local/share/marshell/contexts/claude.md"
 
 [[agents]]
+name = "claude-tty"
+role = "code"
+mode = "interactive"
+description = "Claude CLI interativo com TTY dedicado (Dir Y)"
+command = "claude"
+args = ["{{prompt}}"]
+context_path = "~/.local/share/marshell/contexts/claude.md"
+
+[[agents]]
 name = "gemini"
 role = "code"
-type = "cli"
-description = "Subagente de execução de código via Gemini CLI (Dir Y)"
+mode = "stream"
+description = "Subagente de código via Gemini CLI (Dir Y)"
 command = "gemini"
 args = ["-p", "{{prompt}}"]
 context_path = "~/.local/share/marshell/contexts/gemini.md"
@@ -57,8 +69,8 @@ context_path = "~/.local/share/marshell/contexts/gemini.md"
 [[agents]]
 name = "agy"
 role = "code"
-type = "cli"
-description = "Subagente de execução de código via Antigravity CLI (Dir Y)"
+mode = "interactive"
+description = "Subagente Antigravity CLI com TTY dedicado (Dir Y)"
 command = "agy"
 args = ["{{prompt}}"]
 context_path = "~/.local/share/marshell/contexts/agy.md"
@@ -67,6 +79,7 @@ context_path = "~/.local/share/marshell/contexts/agy.md"
 type AgentConfig struct {
 	Name        string   `toml:"name"`
 	Role        string   `toml:"role"`
+	Mode        string   `toml:"mode"`
 	Type        string   `toml:"type"`
 	Description string   `toml:"description"`
 	Command     string   `toml:"command"`
@@ -241,6 +254,14 @@ func (c *Config) normalizeAndValidate() error {
 		}
 		if a.Role != RoleResearch && a.Role != RoleCode {
 			return fmt.Errorf("agente %q possui role inválido %q (use research ou code)", a.Name, a.Role)
+		}
+
+		a.Mode = strings.ToLower(strings.TrimSpace(a.Mode))
+		if a.Mode == "" {
+			a.Mode = ModeStream
+		}
+		if a.Mode != ModeStream && a.Mode != ModeInteractive {
+			return fmt.Errorf("agente %q possui mode inválido %q (use stream ou interactive)", a.Name, a.Mode)
 		}
 
 		a.Type = strings.ToLower(strings.TrimSpace(a.Type))

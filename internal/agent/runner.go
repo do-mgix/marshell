@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"time"
 
 	"marshell/internal/config"
 )
@@ -23,35 +24,62 @@ const (
 	RoleCode     Role = config.RoleCode
 )
 
-// StreamChunk representa um bloco de saída em streaming vindo de um subagente.
-type StreamChunk struct {
+type Mode string
+
+const (
+	ModeStream      Mode = config.ModeStream
+	ModeInteractive Mode = config.ModeInteractive
+)
+
+type EventType string
+
+const (
+	EventChunk EventType = "chunk"
+	EventErr   EventType = "err"
+	EventDone  EventType = "done"
+)
+
+// StreamEvent representa um evento emitido pelo canal de streaming de um subagente.
+type StreamEvent struct {
+	Type EventType
 	Text string
 	Err  error
-	Done bool
 }
 
 // RunRequest contém o contexto de execução passado ao AgentRunner.
 type RunRequest struct {
 	Prompt      string
-	Dir         string
+	Dir         string // override opcional; se vazio, resolvido por Role (ResearchDir vs WorkDir)
+	ResearchDir string // Dir X
+	WorkDir     string // Dir Y
 	ContextFile string
 	SpecFile    string
 }
 
-// AgentRunner abstrai qualquer subagente (CLI local, adaptador futuro, etc.).
+// AgentRunner abstrai qualquer subagente (CLI em streaming ou interativo com TTY).
 type AgentRunner interface {
 	Name() string
 	Role() Role
-	Run(ctx context.Context, req RunRequest) (<-chan StreamChunk, error)
+	Mode() Mode
+	RunStream(ctx context.Context, req RunRequest) (<-chan StreamEvent, error)
+	BuildInteractiveCmd(req RunRequest) (*exec.Cmd, error)
 }
 
-// CLIRunner implementa AgentRunner invocando um binário CLI com templates de argumentos.
+// CLIRunner implementa AgentRunner invocando um binário CLI com templates de argumentos
+// passados diretamente ao exec.Command (sem shell injection).
 type CLIRunner struct {
-	cfg config.AgentConfig
+	cfg             config.AgentConfig
+	gracefulTimeout time.Duration
 }
 
 func NewCLIRunner(cfg config.AgentConfig) *CLIRunner {
-	return &CLIRunner{cfg: cfg}
+	if cfg.Mode == "" {
+		cfg.Mode = config.ModeStream
+	}
+	return &CLIRunner{
+		cfg:             cfg,
+		gracefulTimeout: 500 * time.Millisecond,
+	}
 }
 
 func (r *CLIRunner) Name() string {
@@ -62,12 +90,44 @@ func (r *CLIRunner) Role() Role {
 	return Role(r.cfg.Role)
 }
 
-// ExpandArgs substitui os placeholders {{prompt}}, {{context_file}}, {{dir}} e {{spec_file}}.
-func ExpandArgs(templates []string, req RunRequest) []string {
+func (r *CLIRunner) Mode() Mode {
+	if r.cfg.Mode == "" {
+		return ModeStream
+	}
+	return Mode(r.cfg.Mode)
+}
+
+// ResolveDir escolhe explicitamente o diretório de trabalho do processo:
+// em :dispatch (SpecFile != ""), executa no work_dir (Dir Y);
+// caso contrário, research_dir (Dir X) para role == "research" e work_dir (Dir Y) para role == "code".
+func (r *CLIRunner) ResolveDir(req RunRequest) string {
+	if req.SpecFile != "" && req.WorkDir != "" {
+		return req.WorkDir
+	}
+	if r.Role() == RoleResearch {
+		if req.ResearchDir != "" {
+			return req.ResearchDir
+		}
+		return req.Dir
+	}
+	if req.WorkDir != "" {
+		return req.WorkDir
+	}
+	return req.Dir
+}
+
+// ExpandArgs substitui de forma segura os placeholders:
+// {{prompt}}, {{dir}}, {{research_dir}}, {{work_dir}}, {{context_file}}, {{spec_file}}.
+func ExpandArgs(templates []string, req RunRequest, effectiveDir string) []string {
+	if effectiveDir == "" {
+		effectiveDir = req.Dir
+	}
 	replacer := strings.NewReplacer(
 		"{{prompt}}", req.Prompt,
+		"{{dir}}", effectiveDir,
+		"{{research_dir}}", req.ResearchDir,
+		"{{work_dir}}", req.WorkDir,
 		"{{context_file}}", req.ContextFile,
-		"{{dir}}", req.Dir,
 		"{{spec_file}}", req.SpecFile,
 	)
 	out := make([]string, len(templates))
@@ -77,42 +137,72 @@ func ExpandArgs(templates []string, req RunRequest) []string {
 	return out
 }
 
-func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (<-chan StreamChunk, error) {
-	if r.cfg.Command == "" {
-		return nil, fmt.Errorf("agente %q sem comando configurado", r.cfg.Name)
+func (r *CLIRunner) prepareCmd(ctx context.Context, req RunRequest) (*exec.Cmd, string, error) {
+	if strings.TrimSpace(r.cfg.Command) == "" {
+		return nil, "", fmt.Errorf("agente %q sem comando configurado", r.cfg.Name)
 	}
 
+	effectiveDir := r.ResolveDir(req)
 	if req.ContextFile != "" {
 		_ = os.MkdirAll(filepath.Dir(req.ContextFile), 0o755)
 	}
 
-	if req.Dir != "" {
-		if info, err := os.Stat(req.Dir); err != nil || !info.IsDir() {
+	if effectiveDir != "" {
+		if info, err := os.Stat(effectiveDir); err != nil || !info.IsDir() {
 			if r.Role() == RoleResearch {
-				if mkErr := os.MkdirAll(req.Dir, 0o755); mkErr != nil {
-					return nil, fmt.Errorf("criar research_dir %s: %w", req.Dir, mkErr)
+				if mkErr := os.MkdirAll(effectiveDir, 0o755); mkErr != nil {
+					return nil, "", fmt.Errorf("criar research_dir %s: %w", effectiveDir, mkErr)
 				}
 			} else {
-				return nil, fmt.Errorf("diretório de trabalho inválido: %s", req.Dir)
+				return nil, "", fmt.Errorf("diretório de trabalho inválido: %s", effectiveDir)
 			}
 		}
 	}
 
-	args := ExpandArgs(r.cfg.Args, req)
-	cmd := exec.Command(r.cfg.Command, args...)
-	if req.Dir != "" {
-		cmd.Dir = req.Dir
+	args := ExpandArgs(r.cfg.Args, req, effectiveDir)
+	var cmd *exec.Cmd
+	if ctx != nil {
+		cmd = exec.CommandContext(ctx, r.cfg.Command, args...)
+	} else {
+		cmd = exec.Command(r.cfg.Command, args...)
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if effectiveDir != "" {
+		cmd.Dir = effectiveDir
+	}
 	cmd.Env = append(os.Environ(),
 		"MARSHELL_AGENT="+r.cfg.Name,
 		"MARSHELL_ROLE="+r.cfg.Role,
-		"MARSHELL_DIR="+req.Dir,
+		"MARSHELL_MODE="+string(r.Mode()),
+		"MARSHELL_DIR="+effectiveDir,
+		"MARSHELL_RESEARCH_DIR="+req.ResearchDir,
+		"MARSHELL_WORK_DIR="+req.WorkDir,
 		"MARSHELL_CONTEXT_FILE="+req.ContextFile,
 	)
 	if req.SpecFile != "" {
 		cmd.Env = append(cmd.Env, "MARSHELL_SPEC_FILE="+req.SpecFile)
 	}
+	return cmd, effectiveDir, nil
+}
+
+// BuildInteractiveCmd constrói um *exec.Cmd pronto para entrega de TTY via tea.ExecProcess.
+func (r *CLIRunner) BuildInteractiveCmd(req RunRequest) (*exec.Cmd, error) {
+	cmd, _, err := r.prepareCmd(nil, req)
+	if err != nil {
+		return nil, err
+	}
+	return cmd, nil
+}
+
+// RunStream executa o subagente em modo stream, isolado em seu próprio process group,
+// capturando stdout e stderr via canal StreamEvent.
+func (r *CLIRunner) RunStream(ctx context.Context, req RunRequest) (<-chan StreamEvent, error) {
+	// Construímos com exec.Command (sem kill abrupto do CommandContext) para gerenciar
+	// SIGTERM -> timeout -> SIGKILL no process group inteiro (-pid).
+	cmd, _, err := r.prepareCmd(nil, req)
+	if err != nil {
+		return nil, err
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
@@ -128,9 +218,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (<-chan StreamChunk
 	go func() {
 		select {
 		case <-ctx.Done():
-			if cmd.Process != nil {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			}
+			terminateProcessGroup(cmd.Process, doneWait, r.gracefulTimeout)
 		case <-doneWait:
 		}
 	}()
@@ -143,7 +231,7 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (<-chan StreamChunk
 		waitErrCh <- err
 	}()
 
-	ch := make(chan StreamChunk, 64)
+	ch := make(chan StreamEvent, 64)
 	go func() {
 		defer close(ch)
 		defer pr.Close()
@@ -151,32 +239,56 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (<-chan StreamChunk
 		reader := bufio.NewReaderSize(pr, 8192)
 		buf := make([]byte, 4096)
 		for {
-			n, err := reader.Read(buf)
+			n, readErr := reader.Read(buf)
 			if n > 0 {
-				ch <- StreamChunk{Text: string(buf[:n])}
+				ch <- StreamEvent{Type: EventChunk, Text: string(buf[:n])}
 			}
-			if err != nil {
+			if readErr != nil {
 				break
 			}
 		}
 
 		waitErr := <-waitErrCh
 		if ctx.Err() != nil {
-			waitErr = ctx.Err()
+			ch <- StreamEvent{Type: EventErr, Err: ctx.Err()}
 		} else if waitErr != nil {
 			var ee *exec.ExitError
 			if errors.As(waitErr, &ee) {
 				waitErr = fmt.Errorf("agente %s encerrou com código %d", r.cfg.Name, ee.ExitCode())
 			}
+			ch <- StreamEvent{Type: EventErr, Err: waitErr}
 		}
 
-		ch <- StreamChunk{Done: true, Err: waitErr}
+		ch <- StreamEvent{Type: EventDone}
 	}()
 
 	return ch, nil
 }
 
-var workdirDirectiveRe = regexp.MustCompile(`(?im)^\s*(?:@marshell:workdir|MARSHELL_WORKDIR:|WORK_DIR:)\s+(.+?)\s*$`)
+// terminateProcessGroup envia SIGTERM para todo o process group (-pid) e, caso o processo
+// ainda esteja vivo após timeout, envia SIGKILL para evitar processos órfãos.
+func terminateProcessGroup(proc *os.Process, done <-chan struct{}, timeout time.Duration) {
+	if proc == nil {
+		return
+	}
+	pid := proc.Pid
+	_ = syscall.Kill(-pid, syscall.SIGTERM)
+
+	if timeout <= 0 {
+		timeout = 500 * time.Millisecond
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+}
+
+var workdirDirectiveRe = regexp.MustCompile(`(?im)^\s*(?:MARSHELL_SUGGEST_DIR:|@marshell:workdir|MARSHELL_WORKDIR:|WORK_DIR:)\s+(.+?)\s*$`)
 
 // DetectWorkDirSuggestion extrai uma sugestão explícita de troca de work_dir da saída de um agente.
 func DetectWorkDirSuggestion(output string) (string, bool) {

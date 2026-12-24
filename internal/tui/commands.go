@@ -30,6 +30,7 @@ type Command struct {
 	FilePath      string
 	SessionAction string // "new" | "list" | "load"
 	SessionID     string
+	SessionName   string
 }
 
 // ParseCommand analisa deterministicamente uma linha de comando do modo : (com ou sem prefixo ':').
@@ -125,14 +126,27 @@ func ParseCommand(input string) (Command, error) {
 		}
 		sub := strings.ToLower(args[0])
 		switch sub {
-		case "new", "list":
+		case "new":
+			if len(args) > 2 {
+				return Command{}, errors.New("uso: :session new [nome]")
+			}
+			cmd := Command{
+				Kind:          CmdSession,
+				Raw:           raw,
+				SessionAction: "new",
+			}
+			if len(args) == 2 {
+				cmd.SessionName = args[1]
+			}
+			return cmd, nil
+		case "list":
 			if len(args) > 1 {
-				return Command{}, fmt.Errorf("uso: :session %s", sub)
+				return Command{}, errors.New("uso: :session list")
 			}
 			return Command{
 				Kind:          CmdSession,
 				Raw:           raw,
-				SessionAction: sub,
+				SessionAction: "list",
 			}, nil
 		case "load":
 			if len(args) != 2 {

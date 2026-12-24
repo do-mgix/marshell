@@ -7,29 +7,47 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 )
 
 const (
-	SenderUser   = "user"
-	SenderAgent  = "agent"
-	SenderSystem = "system"
+	RoleUser   = "user"
+	RoleAgent  = "agent"
+	RoleSystem = "system"
+
+	// Aliases mantidos por compatibilidade interna.
+	SenderUser   = RoleUser
+	SenderAgent  = RoleAgent
+	SenderSystem = RoleSystem
 )
 
 type Message struct {
 	ID        string    `json:"id"`
 	Timestamp time.Time `json:"timestamp"`
-	Sender    string    `json:"sender"`
+	Role      string    `json:"role"`
+	Sender    string    `json:"sender,omitempty"` // compatibilidade de leitura com JSONL legado
 	Agent     string    `json:"agent"`
+	Dir       string    `json:"dir,omitempty"`
 	Content   string    `json:"content"`
+}
+
+func (m Message) EffectiveRole() string {
+	if m.Role != "" {
+		return m.Role
+	}
+	return m.Sender
 }
 
 type SessionMeta struct {
 	ID          string    `json:"id"`
+	Name        string    `json:"name,omitempty"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
 	ResearchDir string    `json:"research_dir"`
@@ -48,7 +66,7 @@ type jsonlRecord struct {
 	Message *Message     `json:"message,omitempty"`
 }
 
-// Manager gerencia a persistência de sessões em JSONL e o reset de arquivos de contexto locais.
+// Manager gerencia a persistência de sessões em JSONL e o reset seguro de contextos locais.
 type Manager struct {
 	sessionsDir string
 }
@@ -73,11 +91,37 @@ func (m *Manager) sessionPath(id string) string {
 
 // New cria e persiste uma nova sessão em JSONL.
 func (m *Manager) New(researchDir, workDir, activeAgent string) (*Session, error) {
+	return m.NewNamed("", researchDir, workDir, activeAgent)
+}
+
+var slugInvalidRe = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+
+func sanitizeSessionName(name string) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	slug := slugInvalidRe.ReplaceAllString(strings.ToLower(name), "-")
+	slug = strings.Trim(slug, "-_")
+	if len(slug) > 32 {
+		slug = slug[:32]
+	}
+	return slug
+}
+
+// NewNamed cria e persiste uma nova sessão com nome opcional em JSONL.
+func (m *Manager) NewNamed(name, researchDir, workDir, activeAgent string) (*Session, error) {
 	now := time.Now()
-	id := fmt.Sprintf("%s-%s", now.Format("20060102-150405"), randomHex(3))
+	stamp := now.Format("20060102-150405")
+	slug := sanitizeSessionName(name)
+	id := fmt.Sprintf("%s-%s", stamp, randomHex(3))
+	if slug != "" {
+		id = fmt.Sprintf("%s-%s-%s", slug, stamp, randomHex(2))
+	}
 	s := &Session{
 		Meta: SessionMeta{
 			ID:          id,
+			Name:        strings.TrimSpace(name),
 			CreatedAt:   now,
 			UpdatedAt:   now,
 			ResearchDir: researchDir,
@@ -112,6 +156,11 @@ func (m *Manager) AppendMessage(s *Session, msg Message) error {
 	if msg.Timestamp.IsZero() {
 		msg.Timestamp = time.Now()
 	}
+	if msg.Role == "" && msg.Sender != "" {
+		msg.Role = msg.Sender
+	}
+	msg.Sender = "" // serializa de forma limpa com campo canônico "role"
+
 	s.Messages = append(s.Messages, msg)
 	s.Meta.UpdatedAt = msg.Timestamp
 	if err := m.appendRecord(s.Meta.ID, jsonlRecord{Type: "message", Message: &msg}); err != nil {
@@ -136,7 +185,6 @@ func (m *Manager) Load(id string) (*Session, error) {
 
 	s := &Session{}
 	scanner := bufio.NewScanner(f)
-	// Buffer de até 8 MB para suportar respostas longas de agentes em uma linha JSONL.
 	scanner.Buffer(make([]byte, 64*1024), 8*1024*1024)
 
 	lineNo := 0
@@ -157,7 +205,11 @@ func (m *Manager) Load(id string) (*Session, error) {
 			}
 		case "message":
 			if rec.Message != nil {
-				s.Messages = append(s.Messages, *rec.Message)
+				msg := *rec.Message
+				if msg.Role == "" && msg.Sender != "" {
+					msg.Role = msg.Sender
+				}
+				s.Messages = append(s.Messages, msg)
 			}
 		}
 	}
@@ -196,10 +248,10 @@ func (m *Manager) List() ([]SessionMeta, error) {
 	return list, nil
 }
 
-// ContextFilePath resolve o arquivo de contexto local efetivo de um agente nesta sessão.
+// ContextFilePath resolve o caminho de contexto local efetivo de um agente nesta sessão.
 func (m *Manager) ContextFilePath(s *Session, agentName, configuredPath string) string {
 	if strings.TrimSpace(configuredPath) != "" {
-		return configuredPath
+		return filepath.Clean(configuredPath)
 	}
 	sid := "default"
 	if s != nil && s.Meta.ID != "" {
@@ -211,25 +263,76 @@ func (m *Manager) ContextFilePath(s *Session, agentName, configuredPath string) 
 	return filepath.Join(m.sessionsDir, "contexts", fmt.Sprintf("%s-%s.md", sid, agentName))
 }
 
-// ResetContext limpa e arquiva localmente o arquivo de contexto do agente/sessão sem chamar nenhum LLM.
-// Retorna o caminho do arquivo arquivado (se havia conteúdo anterior) e o caminho do arquivo limpo.
+func validateSafeResetTarget(targetPath string) (string, error) {
+	clean := filepath.Clean(strings.TrimSpace(targetPath))
+	if clean == "" || clean == "." || clean == ".." {
+		return "", fmt.Errorf("caminho de contexto inseguro: %q", targetPath)
+	}
+	if !filepath.IsAbs(clean) {
+		return "", fmt.Errorf("context_path deve ser absoluto: %q", targetPath)
+	}
+	if clean == string(os.PathSeparator) {
+		return "", errors.New("recusado: context_path não pode apontar para a raiz /")
+	}
+	if home, err := os.UserHomeDir(); err == nil && filepath.Clean(home) == clean {
+		return "", errors.New("recusado: context_path não pode apontar diretamente para o diretório HOME")
+	}
+	return clean, nil
+}
+
+// ResetContext limpa e arquiva localmente o arquivo ou diretório definido em context_path
+// (ou o arquivo de contexto da sessão quando não configurado), sem chamar nenhum LLM
+// e sem jamais modificar ou apagar caminhos fora do alvo configurado.
 func (m *Manager) ResetContext(s *Session, agentName, configuredPath string) (archivedPath string, targetPath string, err error) {
-	targetPath = m.ContextFilePath(s, agentName, configuredPath)
+	rawTarget := m.ContextFilePath(s, agentName, configuredPath)
+	targetPath, err = validateSafeResetTarget(rawTarget)
+	if err != nil {
+		return "", rawTarget, err
+	}
+
+	info, statErr := os.Stat(targetPath)
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return "", targetPath, fmt.Errorf("inspecionar contexto %s: %w", targetPath, statErr)
+	}
+
+	stamp := time.Now().Format("20060102-150405")
+
+	// Caso 1: context_path é um diretório existente.
+	if statErr == nil && info.IsDir() {
+		entries, readErr := os.ReadDir(targetPath)
+		if readErr != nil {
+			return "", targetPath, fmt.Errorf("ler diretório de contexto %s: %w", targetPath, readErr)
+		}
+		if len(entries) > 0 {
+			archiveDir := filepath.Join(filepath.Dir(targetPath), "archive", fmt.Sprintf("%s.%s", filepath.Base(targetPath), stamp))
+			if err := copyDirContents(targetPath, archiveDir); err != nil {
+				return "", targetPath, fmt.Errorf("arquivar diretório de contexto: %w", err)
+			}
+			archivedPath = archiveDir
+			// Remove apenas os itens DENTRO de targetPath (nunca o diretório pai ou irmãos).
+			for _, e := range entries {
+				if err := os.RemoveAll(filepath.Join(targetPath, e.Name())); err != nil {
+					return archivedPath, targetPath, fmt.Errorf("limpar item %s em contexto: %w", e.Name(), err)
+				}
+			}
+		}
+		return archivedPath, targetPath, nil
+	}
+
+	// Caso 2: context_path é um arquivo (existente ou novo).
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return "", targetPath, fmt.Errorf("criar diretório de contexto: %w", err)
 	}
 
-	info, statErr := os.Stat(targetPath)
-	if statErr == nil && !info.IsDir() && info.Size() > 0 {
+	if statErr == nil && info.Size() > 0 {
 		archiveDir := filepath.Join(filepath.Dir(targetPath), "archive")
 		if err := os.MkdirAll(archiveDir, 0o755); err != nil {
 			return "", targetPath, fmt.Errorf("criar diretório de arquivo: %w", err)
 		}
-		stamp := time.Now().Format("20060102-150405")
 		archivedPath = filepath.Join(archiveDir, fmt.Sprintf("%s.%s.bak", filepath.Base(targetPath), stamp))
-		data, err := os.ReadFile(targetPath)
-		if err != nil {
-			return "", targetPath, fmt.Errorf("ler contexto para arquivar: %w", err)
+		data, readErr := os.ReadFile(targetPath)
+		if readErr != nil {
+			return "", targetPath, fmt.Errorf("ler contexto para arquivar: %w", readErr)
 		}
 		if err := os.WriteFile(archivedPath, data, 0o644); err != nil {
 			return "", targetPath, fmt.Errorf("gravar contexto arquivado: %w", err)
@@ -240,6 +343,40 @@ func (m *Manager) ResetContext(s *Session, agentName, configuredPath string) (ar
 		return archivedPath, targetPath, fmt.Errorf("limpar contexto %s: %w", targetPath, err)
 	}
 	return archivedPath, targetPath, nil
+}
+
+func copyDirContents(src, dst string) error {
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			return err
+		}
+		defer out.Close()
+		_, err = io.Copy(out, in)
+		return err
+	})
 }
 
 func (m *Manager) appendRecord(id string, rec jsonlRecord) error {

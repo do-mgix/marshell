@@ -3,6 +3,7 @@ package session
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -14,14 +15,17 @@ func TestSessionManagerLifecycle(t *testing.T) {
 		t.Fatalf("NewManager error: %v", err)
 	}
 
-	s1, err := mgr.New("/tmp/research", "/tmp/projectA", "research")
+	s1, err := mgr.NewNamed("arquitetura v1", "/tmp/research", "/tmp/projectA", "research")
 	if err != nil {
-		t.Fatalf("New s1 error: %v", err)
+		t.Fatalf("NewNamed s1 error: %v", err)
 	}
-	if err := mgr.AppendMessage(s1, Message{Sender: SenderUser, Agent: "research", Content: "olá"}); err != nil {
+	if !strings.HasPrefix(s1.Meta.ID, "arquitetura-v1-") || s1.Meta.Name != "arquitetura v1" {
+		t.Fatalf("unexpected named session meta: %+v", s1.Meta)
+	}
+	if err := mgr.AppendMessage(s1, Message{Role: RoleUser, Agent: "research", Dir: "/tmp/research", Content: "olá"}); err != nil {
 		t.Fatalf("AppendMessage user error: %v", err)
 	}
-	if err := mgr.AppendMessage(s1, Message{Sender: SenderAgent, Agent: "research", Content: "# Plano\n1. Passo"}); err != nil {
+	if err := mgr.AppendMessage(s1, Message{Role: RoleAgent, Agent: "research", Dir: "/tmp/research", Content: "# Plano\n1. Passo"}); err != nil {
 		t.Fatalf("AppendMessage agent error: %v", err)
 	}
 
@@ -35,13 +39,13 @@ func TestSessionManagerLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load error: %v", err)
 	}
-	if loaded.Meta.WorkDir != "/tmp/projectB" || loaded.Meta.ActiveAgent != "claude" {
+	if loaded.Meta.WorkDir != "/tmp/projectB" || loaded.Meta.ActiveAgent != "claude" || loaded.Meta.Name != "arquitetura v1" {
 		t.Fatalf("unexpected loaded meta: %+v", loaded.Meta)
 	}
 	if len(loaded.Messages) != 2 {
 		t.Fatalf("expected 2 messages, got %d", len(loaded.Messages))
 	}
-	if loaded.Messages[0].Content != "olá" || loaded.Messages[1].Sender != SenderAgent {
+	if loaded.Messages[0].Content != "olá" || loaded.Messages[0].Dir != "/tmp/research" || loaded.Messages[1].EffectiveRole() != RoleAgent {
 		t.Fatalf("unexpected messages: %+v", loaded.Messages)
 	}
 
@@ -63,7 +67,7 @@ func TestSessionManagerLifecycle(t *testing.T) {
 	}
 }
 
-func TestResetContextArchivesAndClears(t *testing.T) {
+func TestResetContextFileDirectoryAndSafety(t *testing.T) {
 	tmp := t.TempDir()
 	mgr, err := NewManager(filepath.Join(tmp, "sessions"))
 	if err != nil {
@@ -74,23 +78,23 @@ func TestResetContextArchivesAndClears(t *testing.T) {
 		t.Fatalf("New error: %v", err)
 	}
 
+	// Arquivo irmão fora do context_path que JAMAIS pode ser tocado.
+	siblingKeep := filepath.Join(tmp, "contexts", "untouched.md")
+	_ = os.MkdirAll(filepath.Dir(siblingKeep), 0o755)
+	_ = os.WriteFile(siblingKeep, []byte("preservar"), 0o644)
+
+	// 1. Reset de arquivo context_path.
 	ctxFile := filepath.Join(tmp, "contexts", "claude.md")
-	if err := os.MkdirAll(filepath.Dir(ctxFile), 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
 	if err := os.WriteFile(ctxFile, []byte("contexto antigo importante"), 0o644); err != nil {
 		t.Fatalf("write context: %v", err)
 	}
 
 	archived, target, err := mgr.ResetContext(s, "claude", ctxFile)
 	if err != nil {
-		t.Fatalf("ResetContext error: %v", err)
+		t.Fatalf("ResetContext file error: %v", err)
 	}
-	if target != ctxFile {
-		t.Fatalf("expected target=%s, got %s", ctxFile, target)
-	}
-	if archived == "" {
-		t.Fatal("expected archived path, got empty")
+	if target != ctxFile || archived == "" {
+		t.Fatalf("unexpected reset file result: archived=%q target=%q", archived, target)
 	}
 	archivedBytes, err := os.ReadFile(archived)
 	if err != nil || string(archivedBytes) != "contexto antigo importante" {
@@ -99,6 +103,43 @@ func TestResetContextArchivesAndClears(t *testing.T) {
 	clearedBytes, err := os.ReadFile(ctxFile)
 	if err != nil || len(clearedBytes) != 0 {
 		t.Fatalf("expected cleared context file, got %d bytes (err=%v)", len(clearedBytes), err)
+	}
+
+	// 2. Reset de diretório context_path.
+	ctxDir := filepath.Join(tmp, "contexts", "agy-dir")
+	_ = os.MkdirAll(filepath.Join(ctxDir, "nested"), 0o755)
+	_ = os.WriteFile(filepath.Join(ctxDir, "nested", "state.txt"), []byte("estado-dir"), 0o644)
+
+	archivedDir, targetDir, err := mgr.ResetContext(s, "agy", ctxDir)
+	if err != nil {
+		t.Fatalf("ResetContext dir error: %v", err)
+	}
+	if targetDir != ctxDir || archivedDir == "" {
+		t.Fatalf("unexpected reset dir result: archived=%q target=%q", archivedDir, targetDir)
+	}
+	archivedNested, err := os.ReadFile(filepath.Join(archivedDir, "nested", "state.txt"))
+	if err != nil || string(archivedNested) != "estado-dir" {
+		t.Fatalf("expected archived dir file, got %q (err=%v)", string(archivedNested), err)
+	}
+	rem, err := os.ReadDir(ctxDir)
+	if err != nil || len(rem) != 0 {
+		t.Fatalf("expected empty context dir after reset, got %d items (err=%v)", len(rem), err)
+	}
+
+	// Confirma que arquivo irmão fora do context_path não foi alterado.
+	keepBytes, err := os.ReadFile(siblingKeep)
+	if err != nil || string(keepBytes) != "preservar" {
+		t.Fatalf("sibling file outside context_path was affected: %q (err=%v)", string(keepBytes), err)
+	}
+
+	// 3. Segurança: recusa caminhos perigosos (/ e $HOME).
+	if _, _, err := mgr.ResetContext(s, "claude", "/"); err == nil {
+		t.Fatal("expected error refusing root path /")
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if _, _, err := mgr.ResetContext(s, "claude", home); err == nil {
+			t.Fatal("expected error refusing HOME directory")
+		}
 	}
 }
 

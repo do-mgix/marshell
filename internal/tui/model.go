@@ -15,6 +15,7 @@ import (
 	"marshell/internal/session"
 	"marshell/internal/shell"
 
+	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
@@ -68,8 +69,17 @@ type shellChunkMsg struct {
 
 type agentChunkMsg struct {
 	runID int
-	chunk agent.StreamChunk
+	event agent.StreamEvent
 }
+
+type interactiveDoneMsg struct {
+	agentName string
+	dir       string
+	duration  time.Duration
+	err       error
+}
+
+const streamRenderInterval = 150 * time.Millisecond
 
 type AppModel struct {
 	cfg        *config.Config
@@ -88,6 +98,7 @@ type AppModel struct {
 	promptIn  textarea.Model
 	cmdIn     textinput.Model
 	picker    PickerModel
+	spin      spinner.Model
 	md        *MarkdownRenderer
 
 	width  int
@@ -114,12 +125,16 @@ type AppModel struct {
 	shellExitInfo   string
 
 	// Estado de streaming do subagente
-	agentRunning bool
-	agentRunID   int
-	agentTarget  string
-	agentCh      <-chan agent.StreamChunk
-	agentCancel  context.CancelFunc
-	agentBuf     strings.Builder
+	agentRunning     bool
+	agentRunID       int
+	agentTarget      string
+	agentRunDir      string
+	agentCh          <-chan agent.StreamEvent
+	agentCancel      context.CancelFunc
+	agentBuf         strings.Builder
+	agentErr         error
+	streamRendered   string
+	streamLastRender time.Time
 
 	// Estado auxiliar para pickers e confirmação segura de work_dir
 	pendingDispatchAgent string
@@ -180,6 +195,9 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 	ci.Prompt = ":"
 	ci.Blur()
 
+	sp := spinner.New()
+	sp.Spinner = spinner.MiniDot
+
 	m := &AppModel{
 		cfg:             cfg,
 		styles:          DefaultStyles(),
@@ -195,6 +213,7 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 		promptIn:        ta,
 		cmdIn:           ci,
 		picker:          NewPickerModel(),
+		spin:            sp,
 		md:              NewMarkdownRenderer(78),
 		autoScroll:      true,
 		shellAutoScroll: true,
@@ -204,15 +223,39 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 	return m, nil
 }
 
-// Cleanup cancela quaisquer processos filhos ativos (subagentes ou :!cmd).
+// Cleanup cancela quaisquer processos filhos ativos (subagentes ou :!cmd) e aguarda
+// brevemente o encerramento do process group para evitar processos órfãos ao sair.
 func (m *AppModel) Cleanup() {
 	if m.agentCancel != nil {
 		m.agentCancel()
 		m.agentCancel = nil
+		if m.agentCh != nil {
+			waitDrain(m.agentCh, 700*time.Millisecond)
+		}
+		m.agentRunning = false
 	}
 	if m.shellCancel != nil {
 		m.shellCancel()
 		m.shellCancel = nil
+		if m.shellCh != nil {
+			waitDrain(m.shellCh, 700*time.Millisecond)
+		}
+		m.shellRunning = false
+	}
+}
+
+func waitDrain[T any](ch <-chan T, timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return
+			}
+		case <-timer.C:
+			return
+		}
 	}
 }
 
@@ -257,6 +300,17 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case agentChunkMsg:
 		return m.handleAgentChunk(msg)
+
+	case interactiveDoneMsg:
+		return m.handleInteractiveDone(msg)
+
+	case spinner.TickMsg:
+		if m.agentRunning || m.shellRunning {
+			var cmd tea.Cmd
+			m.spin, cmd = m.spin.Update(msg)
+			return m, cmd
+		}
+		return m, nil
 
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
@@ -751,7 +805,7 @@ func (m *AppModel) openDirPicker() tea.Cmd {
 func (m *AppModel) openAgentPicker() tea.Cmd {
 	items := make([]PickerItem, 0, len(m.cfg.Agents))
 	for _, a := range m.cfg.Agents {
-		tag := a.Role
+		tag := fmt.Sprintf("%s/%s", a.Role, a.Mode)
 		if a.Name == m.activeAgentName() {
 			tag += "*"
 		}
@@ -948,26 +1002,66 @@ func (m *AppModel) startAgentPrompt(agentName, prompt, specFile string) (tea.Mod
 		displayPrompt = fmt.Sprintf("[dispatch -> %s | spec: %s]\n\n%s", agentName, shortenHome(specFile), prompt)
 	}
 	if err := m.sessions.AppendMessage(m.session, session.Message{
-		Sender:  session.SenderUser,
+		Role:    session.RoleUser,
 		Agent:   agentName,
+		Dir:     runDir,
 		Content: displayPrompt,
 	}); err != nil {
 		m.errMsg = fmt.Sprintf("erro ao salvar mensagem: %v", err)
 		return m, nil
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	ch, err := runner.Run(ctx, agent.RunRequest{
+	req := agent.RunRequest{
 		Prompt:      prompt,
 		Dir:         runDir,
+		ResearchDir: m.session.Meta.ResearchDir,
+		WorkDir:     m.session.Meta.WorkDir,
 		ContextFile: ctxFile,
 		SpecFile:    specFile,
-	})
+	}
+
+	// Modo interativo: pausa a TUI e entrega TTY limpo via tea.ExecProcess.
+	if runner.Mode() == agent.ModeInteractive {
+		execCmd, err := runner.BuildInteractiveCmd(req)
+		if err != nil {
+			_ = m.sessions.AppendMessage(m.session, session.Message{
+				Role:    session.RoleSystem,
+				Agent:   agentName,
+				Dir:     runDir,
+				Content: fmt.Sprintf("Falha ao preparar modo interativo de `%s`: %v", agentName, err),
+			})
+			m.historyWidth = 0
+			m.viewDocPath = ""
+			m.refreshMainView(false)
+			m.errMsg = err.Error()
+			return m, nil
+		}
+
+		m.viewDocPath = ""
+		m.viewDocRawMD = ""
+		m.historyWidth = 0
+		m.refreshMainView(false)
+		m.statusMsg = fmt.Sprintf("Sessão interativa de %s em %s...", agentName, shortenHome(execCmd.Dir))
+		startedAt := time.Now()
+		effectiveDir := execCmd.Dir
+		return m, tea.ExecProcess(execCmd, func(err error) tea.Msg {
+			return interactiveDoneMsg{
+				agentName: agentName,
+				dir:       effectiveDir,
+				duration:  time.Since(startedAt),
+				err:       err,
+			}
+		})
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ch, err := runner.RunStream(ctx, req)
 	if err != nil {
 		cancel()
 		_ = m.sessions.AppendMessage(m.session, session.Message{
-			Sender:  session.SenderSystem,
+			Role:    session.RoleSystem,
 			Agent:   agentName,
+			Dir:     runDir,
 			Content: fmt.Sprintf("Falha ao iniciar agente `%s`: %v", agentName, err),
 		})
 		m.historyWidth = 0
@@ -982,24 +1076,52 @@ func (m *AppModel) startAgentPrompt(agentName, prompt, specFile string) (tea.Mod
 	m.agentRunID++
 	m.agentRunning = true
 	m.agentTarget = agentName
+	m.agentRunDir = runDir
 	m.agentCh = ch
 	m.agentCancel = cancel
 	m.agentBuf.Reset()
+	m.agentErr = nil
+	m.streamRendered = ""
+	m.streamLastRender = time.Time{}
 	m.autoScroll = true
 	m.historyWidth = 0
 	m.refreshMainView(false)
 	m.statusMsg = fmt.Sprintf("Executando %s em %s... (Ctrl+c cancela)", agentName, shortenHome(runDir))
 
-	return m, waitAgentChunk(m.agentRunID, ch)
+	return m, tea.Batch(waitAgentChunk(m.agentRunID, ch), m.spin.Tick)
 }
 
-func waitAgentChunk(runID int, ch <-chan agent.StreamChunk) tea.Cmd {
+func (m *AppModel) handleInteractiveDone(msg interactiveDoneMsg) (tea.Model, tea.Cmd) {
+	dur := msg.duration.Round(time.Millisecond)
+	var content string
+	if msg.err != nil {
+		content = fmt.Sprintf("Sessão interativa com `%s` em `%s` encerrada com erro após %s: `%v`",
+			msg.agentName, shortenHome(msg.dir), dur, msg.err)
+		m.errMsg = msg.err.Error()
+	} else {
+		content = fmt.Sprintf("Sessão interativa com `%s` em `%s` concluída (%s).",
+			msg.agentName, shortenHome(msg.dir), dur)
+		m.errMsg = ""
+		m.statusMsg = fmt.Sprintf("%s (interativo) retornou ao marshell (%s).", msg.agentName, dur)
+	}
+	_ = m.sessions.AppendMessage(m.session, session.Message{
+		Role:    session.RoleAgent,
+		Agent:   msg.agentName,
+		Dir:     msg.dir,
+		Content: content,
+	})
+	m.historyWidth = 0
+	m.refreshMainView(false)
+	return m, nil
+}
+
+func waitAgentChunk(runID int, ch <-chan agent.StreamEvent) tea.Cmd {
 	return func() tea.Msg {
-		chunk, ok := <-ch
+		ev, ok := <-ch
 		if !ok {
-			return agentChunkMsg{runID: runID, chunk: agent.StreamChunk{Done: true}}
+			return agentChunkMsg{runID: runID, event: agent.StreamEvent{Type: agent.EventDone}}
 		}
-		return agentChunkMsg{runID: runID, chunk: chunk}
+		return agentChunkMsg{runID: runID, event: ev}
 	}
 }
 
@@ -1007,13 +1129,21 @@ func (m *AppModel) handleAgentChunk(msg agentChunkMsg) (tea.Model, tea.Cmd) {
 	if msg.runID != m.agentRunID {
 		return m, nil
 	}
-	if msg.chunk.Text != "" {
-		m.agentBuf.WriteString(msg.chunk.Text)
-		if m.viewDocPath == "" {
-			m.updateStreamingViewport()
+	switch msg.event.Type {
+	case agent.EventChunk:
+		if msg.event.Text != "" {
+			m.agentBuf.WriteString(msg.event.Text)
+			if m.viewDocPath == "" {
+				m.updateStreamingViewport()
+			}
 		}
-	}
-	if msg.chunk.Done {
+		return m, waitAgentChunk(m.agentRunID, m.agentCh)
+
+	case agent.EventErr:
+		m.agentErr = msg.event.Err
+		return m, waitAgentChunk(m.agentRunID, m.agentCh)
+
+	case agent.EventDone:
 		m.agentRunning = false
 		if m.agentCancel != nil {
 			m.agentCancel()
@@ -1021,12 +1151,14 @@ func (m *AppModel) handleAgentChunk(msg agentChunkMsg) (tea.Model, tea.Cmd) {
 		}
 
 		reply := strings.TrimSpace(m.agentBuf.String())
-		if msg.chunk.Err != nil {
+		runErr := m.agentErr
+		m.agentErr = nil
+		if runErr != nil {
 			if reply != "" {
 				reply += "\n\n"
 			}
-			reply += fmt.Sprintf("> **Aviso:** execução finalizada com erro: `%v`", msg.chunk.Err)
-			m.errMsg = msg.chunk.Err.Error()
+			reply += fmt.Sprintf("> **Aviso:** execução finalizada com erro: `%v`", runErr)
+			m.errMsg = runErr.Error()
 		} else {
 			m.errMsg = ""
 			m.statusMsg = fmt.Sprintf("%s concluiu a resposta.", m.agentTarget)
@@ -1036,8 +1168,9 @@ func (m *AppModel) handleAgentChunk(msg agentChunkMsg) (tea.Model, tea.Cmd) {
 		}
 
 		_ = m.sessions.AppendMessage(m.session, session.Message{
-			Sender:  session.SenderAgent,
+			Role:    session.RoleAgent,
 			Agent:   m.agentTarget,
+			Dir:     m.agentRunDir,
 			Content: reply,
 		})
 		m.agentBuf.Reset()
@@ -1048,8 +1181,14 @@ func (m *AppModel) handleAgentChunk(msg agentChunkMsg) (tea.Model, tea.Cmd) {
 
 		// Verificação segura de troca de work_dir sugerida pelo agente.
 		if suggested, ok := agent.DetectWorkDirSuggestion(reply); ok {
-			if agent.NeedsWorkDirConfirm(m.session.Meta.WorkDir, suggested) {
-				m.pendingWorkDir = suggested
+			isResearch := false
+			if ac, found := m.cfg.FindAgent(m.agentTarget); found && ac.Role == config.RoleResearch {
+				isResearch = true
+			}
+			cleanCur := filepath.Clean(m.session.Meta.WorkDir)
+			cleanSug := filepath.Clean(suggested)
+			if cleanSug != cleanCur && (isResearch || agent.NeedsWorkDirConfirm(cleanCur, cleanSug)) {
+				m.pendingWorkDir = cleanSug
 				m.mode = ModeConfirmDir
 			}
 		}
@@ -1075,8 +1214,9 @@ func (m *AppModel) handleReset() (tea.Model, tea.Cmd) {
 		notice += fmt.Sprintf(" Cópia arquivada em `%s`.", shortenHome(archived))
 	}
 	_ = m.sessions.AppendMessage(m.session, session.Message{
-		Sender:  session.SenderSystem,
+		Role:    session.RoleSystem,
 		Agent:   agentName,
+		Dir:     m.activeDir(),
 		Content: notice,
 	})
 	m.historyWidth = 0
@@ -1089,7 +1229,7 @@ func (m *AppModel) handleReset() (tea.Model, tea.Cmd) {
 func (m *AppModel) handleSessionCommand(cmd Command) (tea.Model, tea.Cmd) {
 	switch cmd.SessionAction {
 	case "new":
-		s, err := m.sessions.New(m.session.Meta.ResearchDir, m.session.Meta.WorkDir, m.activeAgentName())
+		s, err := m.sessions.NewNamed(cmd.SessionName, m.session.Meta.ResearchDir, m.session.Meta.WorkDir, m.activeAgentName())
 		if err != nil {
 			m.errMsg = err.Error()
 			return m, nil
@@ -1166,6 +1306,12 @@ func (m *AppModel) refreshMainView(resetTop bool) {
 }
 
 func (m *AppModel) updateStreamingViewport() {
+	now := time.Now()
+	raw := m.agentBuf.String()
+	if raw != "" && (m.streamLastRender.IsZero() || now.Sub(m.streamLastRender) >= streamRenderInterval) {
+		m.streamRendered = m.md.Render(raw)
+		m.streamLastRender = now
+	}
 	content := m.appendStreamingBlock(m.renderedHistory)
 	m.rawMainContent = content
 	wasAtBottom := m.viewport.AtBottom()
@@ -1177,8 +1323,11 @@ func (m *AppModel) updateStreamingViewport() {
 }
 
 func (m *AppModel) appendStreamingBlock(base string) string {
-	header := m.styles.StreamingBadge.Render(fmt.Sprintf(" %s (streaming...) ", m.agentTarget))
-	streamText := m.agentBuf.String()
+	header := m.styles.StreamingBadge.Render(fmt.Sprintf(" %s %s ", m.spin.View(), m.agentTarget))
+	streamText := m.streamRendered
+	if streamText == "" {
+		streamText = m.agentBuf.String()
+	}
 	if streamText == "" {
 		streamText = "(aguardando saída do subagente...)"
 	}
@@ -1198,10 +1347,10 @@ func (m *AppModel) buildConversationMarkdown() string {
 			sb.WriteString("\n\n---\n\n")
 		}
 		ts := msg.Timestamp.Format("15:04:05")
-		switch msg.Sender {
-		case session.SenderUser:
+		switch msg.EffectiveRole() {
+		case session.RoleUser:
 			sb.WriteString(fmt.Sprintf("### Você → `%s` (%s)\n\n%s", msg.Agent, ts, msg.Content))
-		case session.SenderAgent:
+		case session.RoleAgent:
 			sb.WriteString(fmt.Sprintf("### Agente `%s` (%s)\n\n%s", msg.Agent, ts, msg.Content))
 		default:
 			sb.WriteString(fmt.Sprintf("> **Sistema (%s):** %s", ts, msg.Content))
@@ -1256,13 +1405,13 @@ func (m *AppModel) View() string {
 	if m.overlay == OverlayShell {
 		hdrText := fmt.Sprintf(":! %s   [%s]   %s   (Esc fecha)", m.shellCmd, shortenHome(m.shellDir), m.shellExitInfo)
 		hdr := m.styles.OverlayHeader.Width(m.width).MaxHeight(1).Render(truncateRunes(hdrText, max(10, m.width-2)))
-		return lipgloss.JoinVertical(lipgloss.Left, statusLine, hdr, m.shellView.View(), bottomBar)
+		return lipgloss.JoinVertical(lipgloss.Left, hdr, m.shellView.View(), statusLine, bottomBar)
 	}
 
 	if m.isPickerOverlay() {
 		pickerView := m.picker.View(m.width, max(8, m.height-2), m.styles)
 		centered := lipgloss.Place(m.width, max(3, m.height-2), lipgloss.Center, lipgloss.Center, pickerView)
-		return lipgloss.JoinVertical(lipgloss.Left, statusLine, centered, bottomBar)
+		return lipgloss.JoinVertical(lipgloss.Left, centered, statusLine, bottomBar)
 	}
 
 	promptStyle := m.styles.PromptBox
@@ -1271,7 +1420,7 @@ func (m *AppModel) View() string {
 	}
 	promptBox := promptStyle.Width(max(10, m.width-2)).Render(m.promptIn.View())
 
-	return lipgloss.JoinVertical(lipgloss.Left, statusLine, m.viewport.View(), promptBox, bottomBar)
+	return lipgloss.JoinVertical(lipgloss.Left, m.viewport.View(), promptBox, statusLine, bottomBar)
 }
 
 func (m *AppModel) renderStatusLine() string {
@@ -1288,17 +1437,19 @@ func (m *AppModel) renderStatusLine() string {
 	default:
 		modeStyle = m.styles.ModeNormal
 	}
-	modeBadge := modeStyle.Render(m.mode.String())
+	modeBadge := modeStyle.Render("[" + m.mode.String() + "]")
 
 	agentStyle := m.styles.AgentCode
-	roleTag := "Y"
-	if a := m.currentAgentConfig(); a != nil && a.Role == config.RoleResearch {
-		agentStyle = m.styles.AgentResearch
-		roleTag = "X"
+	roleName := config.RoleCode
+	if a := m.currentAgentConfig(); a != nil {
+		roleName = a.Role
+		if a.Role == config.RoleResearch {
+			agentStyle = m.styles.AgentResearch
+		}
 	}
-	agentLabel := fmt.Sprintf("%s [%s]", m.activeAgentName(), roleTag)
+	agentLabel := fmt.Sprintf("%s (%s)", m.activeAgentName(), roleName)
 	if m.overlay == OverlayShell {
-		agentLabel = "SHELL :!"
+		agentLabel = "shell (:!)"
 	}
 	agentBadge := agentStyle.Render(agentLabel)
 
@@ -1308,10 +1459,14 @@ func (m *AppModel) renderStatusLine() string {
 	}
 	dirBadge := m.styles.DirBadge.Render(dirDisplay)
 
+	sep := m.styles.Dim.Render(" | ")
+
 	var leftParts []string
-	leftParts = append(leftParts, modeBadge, " ", agentBadge, " ", dirBadge)
+	leftParts = append(leftParts, modeBadge, sep, agentBadge, sep, dirBadge)
 	if m.agentRunning {
-		leftParts = append(leftParts, " ", m.styles.StreamingBadge.Render("STREAM"))
+		leftParts = append(leftParts, sep, m.styles.StreamingBadge.Render(m.spin.View()+" stream"))
+	} else if m.shellRunning {
+		leftParts = append(leftParts, sep, m.styles.StreamingBadge.Render(m.spin.View()+" :!"))
 	}
 	left := lipgloss.JoinHorizontal(lipgloss.Center, leftParts...)
 
@@ -1321,12 +1476,13 @@ func (m *AppModel) renderStatusLine() string {
 	}
 	pageBadge := m.styles.PageBadge.Render(FormatPage(ViewportPage(activeVP)))
 
-	gap := m.width - lipgloss.Width(left) - lipgloss.Width(pageBadge)
-	if gap < 1 {
-		gap = 1
+	right := lipgloss.JoinHorizontal(lipgloss.Center, sep, pageBadge)
+	gap := m.width - lipgloss.Width(left) - lipgloss.Width(right)
+	if gap < 0 {
+		gap = 0
 	}
 	spacer := m.styles.StatusBar.Render(strings.Repeat(" ", gap))
-	return m.styles.StatusBar.Width(m.width).MaxHeight(1).Render(left + spacer + pageBadge)
+	return m.styles.StatusBar.Width(m.width).MaxHeight(1).Render(left + spacer + right)
 }
 
 func (m *AppModel) renderBottomBar() string {

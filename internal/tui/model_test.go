@@ -38,10 +38,20 @@ func newTestAppModel(t *testing.T) (*AppModel, string, string) {
 			{
 				Name:        "claude",
 				Role:        config.RoleCode,
+				Mode:        config.ModeStream,
 				Type:        "cli",
 				Command:     "sh",
 				Args:        []string{"-c", `printf "%s" "$1"`, "_", "{{prompt}}"},
 				ContextPath: filepath.Join(tmp, "contexts", "claude.md"),
+			},
+			{
+				Name:        "agy",
+				Role:        config.RoleCode,
+				Mode:        config.ModeInteractive,
+				Type:        "cli",
+				Command:     "sh",
+				Args:        []string{"-c", "true"},
+				ContextPath: filepath.Join(tmp, "contexts", "agy.md"),
 			},
 		},
 	}
@@ -82,12 +92,12 @@ func TestWorkDirSuggestionRequiresExplicitConfirmation(t *testing.T) {
 
 	m.agentRunning = true
 	m.agentRunID = 1
-	m.agentTarget = "claude"
-	m.agentBuf.WriteString("Sugestão:\n@marshell:workdir " + otherDir + "\n")
+	m.agentTarget = "research"
+	m.agentBuf.WriteString("Sugestão:\nMARSHELL_SUGGEST_DIR: " + otherDir + "\n")
 
 	m.handleAgentChunk(agentChunkMsg{
 		runID: 1,
-		chunk: agent.StreamChunk{Done: true},
+		event: agent.StreamEvent{Type: agent.EventDone},
 	})
 
 	if m.mode != ModeConfirmDir {
@@ -102,18 +112,64 @@ func TestWorkDirSuggestionRequiresExplicitConfirmation(t *testing.T) {
 		t.Fatalf("expected confirmation prompt in bottom bar, got %q", view)
 	}
 
-	// Recusa com 'n' mantém o diretório atual.
+	// Recusa com 'n' mantém o diretório atual e não adiciona ao histórico.
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
 	if m.mode != ModeNormal || m.session.Meta.WorkDir != workDir {
 		t.Fatalf("expected decline to preserve work_dir, mode=%v dir=%s", m.mode, m.session.Meta.WorkDir)
 	}
+	for _, h := range m.dirHistory.List() {
+		if h == otherDir {
+			t.Fatalf("declined dir %s must not be added to dirHistory", otherDir)
+		}
+	}
 
-	// Nova sugestão aceita com 'y' altera o diretório.
+	// Nova sugestão aceita com 'y' altera work_dir e atualiza o histórico.
 	m.pendingWorkDir = otherDir
 	m.mode = ModeConfirmDir
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	if m.mode != ModeNormal || m.session.Meta.WorkDir != otherDir {
 		t.Fatalf("expected confirm 'y' to update work_dir to %s, got %s", otherDir, m.session.Meta.WorkDir)
+	}
+	hist := m.dirHistory.List()
+	if len(hist) == 0 || hist[0] != otherDir {
+		t.Fatalf("expected confirmed dir %s at top of dirHistory, got %+v", otherDir, hist)
+	}
+}
+
+func TestDispatchDirXToDirYAndPicker(t *testing.T) {
+	m, researchDir, workDir := newTestAppModel(t)
+	specPath := filepath.Join(researchDir, "plano-api.md")
+	if err := os.WriteFile(specPath, []byte("# Plano API\nCriar endpoint /health"), 0o644); err != nil {
+		t.Fatalf("write spec: %v", err)
+	}
+
+	// Sem arquivo: abre picker fuzzy com os .md de research_dir.
+	m.executeCommand(":dispatch claude")
+	if m.overlay != OverlayDispatchPicker {
+		t.Fatalf("expected OverlayDispatchPicker, got %v", m.overlay)
+	}
+	if len(m.picker.All) != 1 || m.picker.All[0].Value != specPath {
+		t.Fatalf("expected spec %s in picker, got %+v", specPath, m.picker.All)
+	}
+	m.picker.Close()
+	m.overlay = OverlayNone
+
+	// Com arquivo relativo ao Dir X: executa claude no Dir Y e registra rastreabilidade.
+	_, cmd := m.executeCommand(":dispatch claude plano-api.md")
+	if cmd == nil {
+		t.Fatalf("expected non-nil cmd on dispatch, errMsg=%q", m.errMsg)
+	}
+	defer m.Cleanup()
+
+	if m.agentRunDir != workDir {
+		t.Fatalf("expected dispatch to run in workDir %s, got %s", workDir, m.agentRunDir)
+	}
+	if len(m.session.Messages) == 0 {
+		t.Fatal("expected dispatch recorded in session messages")
+	}
+	last := m.session.Messages[len(m.session.Messages)-1]
+	if last.Dir != workDir || !strings.Contains(last.Content, "plano-api.md") {
+		t.Fatalf("expected dispatch trace with workDir and spec path, got %+v", last)
 	}
 }
 
@@ -138,5 +194,104 @@ func TestSearchLinesStripsANSI(t *testing.T) {
 	matches := FindMatchingLines(content, "resultado")
 	if len(matches) != 2 || matches[0] != 1 || matches[1] != 3 {
 		t.Fatalf("unexpected matches: %+v", matches)
+	}
+}
+
+func TestInteractiveAgentExecProcessAndRecord(t *testing.T) {
+	m, _, workDir := newTestAppModel(t)
+	m.executeCommand(":agent agy")
+	if m.activeAgentName() != "agy" {
+		t.Fatalf("expected active agent agy, got %s", m.activeAgentName())
+	}
+
+	_, cmd := m.startAgentPrompt("agy", "refatore X", "")
+	if cmd == nil {
+		t.Fatal("expected tea.ExecProcess cmd for interactive agent, got nil")
+	}
+
+	m.handleInteractiveDone(interactiveDoneMsg{
+		agentName: "agy",
+		dir:       workDir,
+		err:       nil,
+	})
+	if len(m.session.Messages) < 2 {
+		t.Fatalf("expected user + interactive return messages, got %d", len(m.session.Messages))
+	}
+	last := m.session.Messages[len(m.session.Messages)-1]
+	if !strings.Contains(last.Content, "Sessão interativa") || last.Agent != "agy" {
+		t.Fatalf("unexpected interactive return message: %+v", last)
+	}
+}
+
+func TestSmartAutoScrollPausesWhenScrolledUp(t *testing.T) {
+	m, _, _ := newTestAppModel(t)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 15})
+
+	var big strings.Builder
+	for i := 0; i < 60; i++ {
+		big.WriteString("linha de conteúdo para paginação\n")
+	}
+	m.renderedHistory = big.String()
+	m.historyWidth = 98
+	m.agentRunning = true
+	m.agentRunID = 2
+	m.agentTarget = "claude"
+	m.autoScroll = true
+
+	m.updateStreamingViewport()
+	if !m.viewport.AtBottom() {
+		t.Fatal("expected viewport at bottom initially")
+	}
+
+	// Usuário rola para cima: auto-scroll deve pausar.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'k'}})
+	if m.autoScroll {
+		t.Fatal("expected autoScroll paused after scrolling up")
+	}
+	savedOffset := m.viewport.YOffset
+
+	// Novo chunk chega enquanto usuário lê página anterior.
+	m.agentBuf.WriteString("novo bloco\nmais uma linha\n")
+	m.updateStreamingViewport()
+	if m.viewport.YOffset != savedOffset {
+		t.Fatalf("expected YOffset preserved at %d while paused, got %d", savedOffset, m.viewport.YOffset)
+	}
+
+	// Usuário volta ao fim com G: auto-scroll retoma.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'G'}})
+	if !m.autoScroll || !m.viewport.AtBottom() {
+		t.Fatal("expected autoScroll resumed after pressing G")
+	}
+}
+
+func TestAgentCommandSwitchAndPicker(t *testing.T) {
+	m, _, _ := newTestAppModel(t)
+	m.executeCommand(":agent claude")
+	if m.activeAgentName() != "claude" {
+		t.Fatalf("expected active agent claude, got %s", m.activeAgentName())
+	}
+	m.executeCommand(":agent")
+	if m.overlay != OverlayAgentPicker {
+		t.Fatalf("expected OverlayAgentPicker, got %v", m.overlay)
+	}
+}
+
+func TestStatusLineFormatConsistent(t *testing.T) {
+	m, researchDir, workDir := newTestAppModel(t)
+	sl := m.renderStatusLine()
+	for _, want := range []string{"[NORMAL]", "research (research)", shortenHome(researchDir), "Página "} {
+		if !strings.Contains(sl, want) {
+			t.Fatalf("expected %q in statusline %q", want, sl)
+		}
+	}
+
+	m.executeCommand(":agent claude")
+	m.mode = ModeInsert
+	sl2 := m.renderStatusLine()
+	for _, want := range []string{"[INSERT]", "claude (code)", shortenHome(workDir), "Página "} {
+		if !strings.Contains(sl2, want) {
+			t.Fatalf("expected %q in statusline %q", want, sl2)
+		}
 	}
 }

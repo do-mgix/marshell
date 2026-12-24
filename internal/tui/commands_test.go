@@ -90,8 +90,16 @@ func TestParseCommandValid(t *testing.T) {
 		{
 			input: ":session new",
 			check: func(t *testing.T, cmd Command) {
-				if cmd.Kind != CmdSession || cmd.SessionAction != "new" {
+				if cmd.Kind != CmdSession || cmd.SessionAction != "new" || cmd.SessionName != "" {
 					t.Fatalf("unexpected session new cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: `:session new "sprint-auth"`,
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdSession || cmd.SessionAction != "new" || cmd.SessionName != "sprint-auth" {
+					t.Fatalf("unexpected session new named cmd: %+v", cmd)
 				}
 			},
 		},

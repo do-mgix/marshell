@@ -28,30 +28,73 @@ func TestLoadAndDefaults(t *testing.T) {
 	if strings.HasPrefix(cfg.ResearchDir, "~") {
 		t.Fatalf("expected expanded research_dir, got %q", cfg.ResearchDir)
 	}
-	if len(cfg.Agents) < 4 {
-		t.Fatalf("expected at least 4 agents, got %d", len(cfg.Agents))
+	if len(cfg.Agents) < 5 {
+		t.Fatalf("expected at least 5 agents, got %d", len(cfg.Agents))
 	}
-	if a, ok := cfg.FindAgent("claude"); !ok || a.Role != RoleCode {
-		t.Fatalf("expected claude agent with role code, got %+v (ok=%v)", a, ok)
+	if a, ok := cfg.FindAgent("claude"); !ok || a.Role != RoleCode || a.Mode != ModeStream {
+		t.Fatalf("expected claude agent with role=code mode=stream, got %+v (ok=%v)", a, ok)
+	}
+	if a, ok := cfg.FindAgent("agy"); !ok || a.Role != RoleCode || a.Mode != ModeInteractive {
+		t.Fatalf("expected agy agent with role=code mode=interactive, got %+v (ok=%v)", a, ok)
 	}
 }
 
 func TestLoadValidationErrors(t *testing.T) {
 	tmp := t.TempDir()
-	badPath := filepath.Join(tmp, "bad.toml")
-	content := `
+
+	t.Run("invalid submit_key", func(t *testing.T) {
+		badPath := filepath.Join(tmp, "bad_submit.toml")
+		content := `
 submit_key = "invalid"
 [[agents]]
 name = "a"
 role = "code"
 command = "echo"
 `
-	if err := os.WriteFile(badPath, []byte(content), 0o644); err != nil {
-		t.Fatalf("write bad config: %v", err)
-	}
-	if _, err := Load(badPath); err == nil {
-		t.Fatal("expected error for invalid submit_key, got nil")
-	}
+		if err := os.WriteFile(badPath, []byte(content), 0o644); err != nil {
+			t.Fatalf("write bad config: %v", err)
+		}
+		if _, err := Load(badPath); err == nil {
+			t.Fatal("expected error for invalid submit_key, got nil")
+		}
+	})
+
+	t.Run("invalid agent mode", func(t *testing.T) {
+		badPath := filepath.Join(tmp, "bad_mode.toml")
+		content := `
+[[agents]]
+name = "a"
+role = "code"
+mode = "teleport"
+command = "echo"
+`
+		if err := os.WriteFile(badPath, []byte(content), 0o644); err != nil {
+			t.Fatalf("write bad mode config: %v", err)
+		}
+		if _, err := Load(badPath); err == nil {
+			t.Fatal("expected error for invalid mode, got nil")
+		}
+	})
+
+	t.Run("default mode is stream when omitted", func(t *testing.T) {
+		okPath := filepath.Join(tmp, "default_mode.toml")
+		content := `
+[[agents]]
+name = "a"
+role = "research"
+command = "echo"
+`
+		if err := os.WriteFile(okPath, []byte(content), 0o644); err != nil {
+			t.Fatalf("write default mode config: %v", err)
+		}
+		cfg, err := Load(okPath)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if cfg.Agents[0].Mode != ModeStream {
+			t.Fatalf("expected default mode=stream, got %q", cfg.Agents[0].Mode)
+		}
+	})
 }
 
 func TestEnsureDefaultConfigFile(t *testing.T) {

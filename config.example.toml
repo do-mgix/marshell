@@ -17,16 +17,19 @@ favorite_dirs = [
 ]
 
 # Definição dos subagentes
-# Placeholders disponíveis em args:
-#   {{prompt}}       -> texto enviado pelo usuário ou conteúdo/referência do dispatch
-#   {{context_file}} -> arquivo de contexto local da sessão/agente
-#   {{dir}}          -> diretório ativo (research_dir para role="research", work_dir para role="code")
-#   {{spec_file}}    -> caminho do arquivo .md quando invocado via :dispatch
+# Campos:
+#   name         -> identificador usado em :agent e :dispatch
+#   role         -> "research" (roda em research_dir / Dir X) ou "code" (roda em work_dir / Dir Y)
+#   mode         -> "stream" (captura stdout/stderr no viewport) ou "interactive" (entrega TTY via ExecProcess)
+#   command      -> binário executável
+#   args         -> lista de argumentos (sem shell injection); placeholders disponíveis:
+#                   {{prompt}}, {{dir}}, {{research_dir}}, {{work_dir}}, {{context_file}}, {{spec_file}}
+#   context_path -> caminho opcional (arquivo ou diretório) limpo/arquivado localmente pelo :reset
 
 [[agents]]
 name = "research"
 role = "research"
-type = "cli"
+mode = "stream"
 description = "Agente de pesquisa e planejamento em Markdown (Dir X)"
 command = "gemini"
 args = ["-p", "{{prompt}}"]
@@ -35,17 +38,26 @@ context_path = "~/.local/share/marshell/contexts/research.md"
 [[agents]]
 name = "claude"
 role = "code"
-type = "cli"
-description = "Subagente de execução de código via Claude CLI (Dir Y)"
+mode = "stream"
+description = "Subagente de código via Claude CLI em streaming (Dir Y)"
 command = "claude"
 args = ["-p", "{{prompt}}"]
 context_path = "~/.local/share/marshell/contexts/claude.md"
 
 [[agents]]
+name = "claude-tty"
+role = "code"
+mode = "interactive"
+description = "Claude CLI interativo com TTY dedicado (Dir Y)"
+command = "claude"
+args = ["{{prompt}}"]
+context_path = "~/.local/share/marshell/contexts/claude.md"
+
+[[agents]]
 name = "gemini"
 role = "code"
-type = "cli"
-description = "Subagente de execução de código via Gemini CLI (Dir Y)"
+mode = "stream"
+description = "Subagente de código via Gemini CLI (Dir Y)"
 command = "gemini"
 args = ["-p", "{{prompt}}"]
 context_path = "~/.local/share/marshell/contexts/gemini.md"
@@ -53,8 +65,8 @@ context_path = "~/.local/share/marshell/contexts/gemini.md"
 [[agents]]
 name = "agy"
 role = "code"
-type = "cli"
-description = "Subagente de execução de código via Antigravity CLI (Dir Y)"
+mode = "interactive"
+description = "Subagente Antigravity CLI com TTY dedicado (Dir Y)"
 command = "agy"
 args = ["{{prompt}}"]
 context_path = "~/.local/share/marshell/contexts/agy.md"

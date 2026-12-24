@@ -21,11 +21,13 @@ type Chunk struct {
 }
 
 // Executor executa comandos de shell determinísticos via `sh -c` com isolamento
-// de process group para garantir encerramento limpo de filhos ao cancelar.
-type Executor struct{}
+// de process group para garantir encerramento limpo (SIGTERM -> SIGKILL) ao cancelar.
+type Executor struct {
+	gracefulTimeout time.Duration
+}
 
 func NewExecutor() *Executor {
-	return &Executor{}
+	return &Executor{gracefulTimeout: 400 * time.Millisecond}
 }
 
 // RunStream executa command em dir usando `sh -c` e envia stdout+stderr em texto puro pelo canal.
@@ -51,13 +53,25 @@ func (e *Executor) RunStream(ctx context.Context, dir, command string) (<-chan C
 		return nil, fmt.Errorf("iniciar shell: %w", err)
 	}
 
-	// Goroutine dedicada para matar todo o process group caso ctx seja cancelado.
+	// Goroutine dedicada para encerrar todo o process group (SIGTERM -> timeout -> SIGKILL).
 	doneWait := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
 			if cmd.Process != nil {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				pid := cmd.Process.Pid
+				_ = syscall.Kill(-pid, syscall.SIGTERM)
+				timeout := e.gracefulTimeout
+				if timeout <= 0 {
+					timeout = 400 * time.Millisecond
+				}
+				timer := time.NewTimer(timeout)
+				defer timer.Stop()
+				select {
+				case <-doneWait:
+				case <-timer.C:
+					_ = syscall.Kill(-pid, syscall.SIGKILL)
+				}
 			}
 		case <-doneWait:
 		}

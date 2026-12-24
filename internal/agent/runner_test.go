@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -9,17 +11,36 @@ import (
 	"marshell/internal/config"
 )
 
-func TestExpandArgs(t *testing.T) {
+func TestExpandArgsAllPlaceholdersAndInjectionSafe(t *testing.T) {
+	dangerousPrompt := "oi; rm -rf / && $(whoami)"
+	req := RunRequest{
+		Prompt:      dangerousPrompt,
+		ResearchDir: "/tmp/research-x",
+		WorkDir:     "/tmp/work-y",
+		ContextFile: "/tmp/ctx.md",
+		SpecFile:    "/tmp/research-x/spec.md",
+	}
 	args := ExpandArgs(
-		[]string{"-p", "{{prompt}}", "--ctx={{context_file}}", "--dir", "{{dir}}", "--spec", "{{spec_file}}"},
-		RunRequest{
-			Prompt:      "implemente X",
-			ContextFile: "/tmp/ctx.md",
-			Dir:         "/tmp/proj",
-			SpecFile:    "/tmp/spec.md",
+		[]string{
+			"-p", "{{prompt}}",
+			"--dir={{dir}}",
+			"--research", "{{research_dir}}",
+			"--work", "{{work_dir}}",
+			"--ctx={{context_file}}",
+			"--spec", "{{spec_file}}",
 		},
+		req,
+		"/tmp/work-y",
 	)
-	want := []string{"-p", "implemente X", "--ctx=/tmp/ctx.md", "--dir", "/tmp/proj", "--spec", "/tmp/spec.md"}
+
+	want := []string{
+		"-p", dangerousPrompt,
+		"--dir=/tmp/work-y",
+		"--research", "/tmp/research-x",
+		"--work", "/tmp/work-y",
+		"--ctx=/tmp/ctx.md",
+		"--spec", "/tmp/research-x/spec.md",
+	}
 	for i := range want {
 		if args[i] != want[i] {
 			t.Fatalf("arg[%d] = %q, want %q", i, args[i], want[i])
@@ -27,66 +48,141 @@ func TestExpandArgs(t *testing.T) {
 	}
 }
 
-func TestCLIRunnerStreamAndCancel(t *testing.T) {
-	runner := NewCLIRunner(config.AgentConfig{
-		Name:    "echo-agent",
+func TestCLIRunnerSelectsCorrectCmdDirByRole(t *testing.T) {
+	tmp := t.TempDir()
+	dirX := filepath.Join(tmp, "dirX")
+	dirY := filepath.Join(tmp, "dirY")
+	_ = os.MkdirAll(dirX, 0o755)
+	_ = os.MkdirAll(dirY, 0o755)
+
+	req := RunRequest{
+		Prompt:      "hello",
+		ResearchDir: dirX,
+		WorkDir:     dirY,
+	}
+
+	researchRunner := NewCLIRunner(config.AgentConfig{
+		Name:    "research",
+		Role:    config.RoleResearch,
+		Mode:    config.ModeInteractive,
+		Command: "pwd",
+		Args:    []string{"{{dir}}"},
+	})
+	cmdX, err := researchRunner.BuildInteractiveCmd(req)
+	if err != nil {
+		t.Fatalf("BuildInteractiveCmd research error: %v", err)
+	}
+	if cmdX.Dir != dirX {
+		t.Fatalf("research cmd.Dir = %q, want %q", cmdX.Dir, dirX)
+	}
+	if len(cmdX.Args) < 2 || cmdX.Args[1] != dirX {
+		t.Fatalf("research {{dir}} arg = %+v, want %q", cmdX.Args, dirX)
+	}
+
+	codeRunner := NewCLIRunner(config.AgentConfig{
+		Name:    "claude",
 		Role:    config.RoleCode,
-		Type:    "cli",
+		Mode:    config.ModeInteractive,
+		Command: "pwd",
+		Args:    []string{"{{dir}}"},
+	})
+	cmdY, err := codeRunner.BuildInteractiveCmd(req)
+	if err != nil {
+		t.Fatalf("BuildInteractiveCmd code error: %v", err)
+	}
+	if cmdY.Dir != dirY {
+		t.Fatalf("code cmd.Dir = %q, want %q", cmdY.Dir, dirY)
+	}
+	if len(cmdY.Args) < 2 || cmdY.Args[1] != dirY {
+		t.Fatalf("code {{dir}} arg = %+v, want %q", cmdY.Args, dirY)
+	}
+}
+
+func TestCLIRunnerRunStreamAndGracefulCancel(t *testing.T) {
+	tmp := t.TempDir()
+	dirY := filepath.Join(tmp, "projectY")
+	_ = os.MkdirAll(dirY, 0o755)
+
+	runner := NewCLIRunner(config.AgentConfig{
+		Name:    "mock-code",
+		Role:    config.RoleCode,
+		Mode:    config.ModeStream,
 		Command: "sh",
-		Args:    []string{"-c", `printf "linha 1: %s\n" "$1"; printf "linha 2\n"`, "_", "{{prompt}}"},
+		Args:    []string{"-c", `printf "cwd=%s\n" "$(pwd)"; printf "prompt=%s\n" "$1"; printf "errline\n" >&2`, "_", "{{prompt}}"},
 	})
 
-	ch, err := runner.Run(context.Background(), RunRequest{
-		Prompt: "teste",
-		Dir:    t.TempDir(),
+	ch, err := runner.RunStream(context.Background(), RunRequest{
+		Prompt:      "teste $(echo nao-executa)",
+		ResearchDir: filepath.Join(tmp, "dirX"),
+		WorkDir:     dirY,
 	})
 	if err != nil {
-		t.Fatalf("Run error: %v", err)
+		t.Fatalf("RunStream error: %v", err)
 	}
 
 	var buf strings.Builder
-	var last StreamChunk
-	for c := range ch {
-		buf.WriteString(c.Text)
-		if c.Done {
-			last = c
+	var gotDone bool
+	var gotErr error
+	for ev := range ch {
+		switch ev.Type {
+		case EventChunk:
+			buf.WriteString(ev.Text)
+		case EventErr:
+			gotErr = ev.Err
+		case EventDone:
+			gotDone = true
 		}
 	}
-	if !last.Done || last.Err != nil {
-		t.Fatalf("expected clean finish, got %+v", last)
+	if !gotDone || gotErr != nil {
+		t.Fatalf("expected clean done without err, got done=%v err=%v", gotDone, gotErr)
 	}
-	if !strings.Contains(buf.String(), "linha 1: teste") || !strings.Contains(buf.String(), "linha 2") {
-		t.Fatalf("unexpected stream output: %q", buf.String())
+	out := buf.String()
+	if !strings.Contains(out, "cwd="+dirY) {
+		t.Fatalf("expected cwd=%s in output, got %q", dirY, out)
+	}
+	if !strings.Contains(out, "prompt=teste $(echo nao-executa)") {
+		t.Fatalf("expected literal prompt without shell expansion, got %q", out)
+	}
+	if !strings.Contains(out, "errline") {
+		t.Fatalf("expected stderr captured in stream, got %q", out)
 	}
 
-	// Testa cancelamento com context.
-	sleepRunner := NewCLIRunner(config.AgentConfig{
-		Name:    "sleep-agent",
+	// Testa cancelamento com SIGTERM -> SIGKILL em processo que ignora SIGTERM.
+	stubborn := NewCLIRunner(config.AgentConfig{
+		Name:    "stubborn",
 		Role:    config.RoleCode,
-		Type:    "cli",
+		Mode:    config.ModeStream,
 		Command: "sh",
-		Args:    []string{"-c", "sleep 30"},
+		Args:    []string{"-c", "trap '' TERM; sleep 30"},
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	stubborn.gracefulTimeout = 100 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
 	defer cancel()
-	ch2, err := sleepRunner.Run(ctx, RunRequest{Dir: t.TempDir()})
+	ch2, err := stubborn.RunStream(ctx, RunRequest{WorkDir: dirY})
 	if err != nil {
-		t.Fatalf("sleep Run error: %v", err)
+		t.Fatalf("stubborn RunStream error: %v", err)
 	}
-	for c := range ch2 {
-		if c.Done {
-			last = c
+	var cancelErr error
+	for ev := range ch2 {
+		if ev.Type == EventErr {
+			cancelErr = ev.Err
 		}
 	}
-	if last.Err == nil {
-		t.Fatal("expected cancel error, got nil")
+	if cancelErr == nil {
+		t.Fatal("expected cancel error from EventErr, got nil")
 	}
 }
 
 func TestWorkDirSuggestionAndConfirm(t *testing.T) {
-	p, ok := DetectWorkDirSuggestion("Analisei o projeto.\n@marshell:workdir /tmp/outro-projeto\nPronto.")
+	p, ok := DetectWorkDirSuggestion("Sugestão:\nMARSHELL_SUGGEST_DIR: /tmp/outro-projeto\nPronto.")
 	if !ok || p != "/tmp/outro-projeto" {
-		t.Fatalf("unexpected detection: path=%q ok=%v", p, ok)
+		t.Fatalf("unexpected detection for MARSHELL_SUGGEST_DIR: path=%q ok=%v", p, ok)
+	}
+
+	p2, ok2 := DetectWorkDirSuggestion("@marshell:workdir /tmp/legado")
+	if !ok2 || p2 != "/tmp/legado" {
+		t.Fatalf("unexpected detection for @marshell:workdir: path=%q ok=%v", p2, ok2)
 	}
 
 	if NeedsWorkDirConfirm("/home/mine/proj", "/home/mine/proj/sub/pkg") {
