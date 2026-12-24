@@ -25,6 +25,10 @@ research_dir = "~/.marshell/docs"
 submit_key = "enter"
 default_agent = "research"
 
+# ATENÇÃO (RISCO): ativa --dangerously-skip-permissions (yolo) para TODOS os agentes suportados.
+# dangerously_skip_permissions = false
+# yolo = false
+
 favorite_dirs = [
   "~/.marshell/docs",
   "~/projetos",
@@ -37,6 +41,7 @@ mode = "stream"
 description = "Agente de pesquisa e planejamento em Markdown via agy (~/.marshell/docs)"
 command = "agy"
 # model = "gemini-4-neon-high"
+# dangerously_skip_permissions = false # ou yolo = false (risco: aprova ferramentas sem confirmação)
 args = ["-p", "{{prompt}}"]
 
 [[agents]]
@@ -46,7 +51,26 @@ mode = "interactive"
 description = "Agente de código interativo via agy com TTY dedicado (Dir Y)"
 command = "agy"
 # model = "gemini-4-neon-high"
+# dangerously_skip_permissions = false # ou yolo = false (risco)
 args = ["-i", "{{prompt}}"]
+
+[[agents]]
+name = "aichat-research"
+role = "research"
+mode = "stream"
+description = "Agente de pesquisa leve via aichat (streaming com sessão por ID)"
+command = "aichat"
+# model = "gemini:gemini-3.5-flash"
+args = ["-s", "{{session_id}}", "--save-session", "{{prompt}}"]
+
+[[agents]]
+name = "aichat-code"
+role = "code"
+mode = "stream"
+description = "Agente de código via aichat (não recomendado — sem edição autônoma de arquivos)"
+command = "aichat"
+# model = "gemini:gemini-3.1-pro-preview"
+args = ["-s", "{{session_id}}", "--save-session", "{{prompt}}"]
 `
 
 // DefaultResearchInstructionsMD é o GEMINI.md mínimo criado em research_dir (~/.marshell/docs)
@@ -64,26 +88,30 @@ Você está atuando exclusivamente como **Agente de Pesquisa** dentro do diretó
 `
 
 type AgentConfig struct {
-	Name        string   `toml:"name"`
-	Role        string   `toml:"role"`
-	Mode        string   `toml:"mode"`
-	Type        string   `toml:"type"`
-	Model       string   `toml:"model"`
-	Description string   `toml:"description"`
-	Command     string   `toml:"command"`
-	Args        []string `toml:"args"`
-	ContextPath string   `toml:"context_path"`
+	Name                 string   `toml:"name"`
+	Role                 string   `toml:"role"`
+	Mode                 string   `toml:"mode"`
+	Type                 string   `toml:"type"`
+	Model                string   `toml:"model"`
+	DangerouslySkipPerms bool     `toml:"dangerously_skip_permissions"`
+	Yolo                 bool     `toml:"yolo"`
+	Description          string   `toml:"description"`
+	Command              string   `toml:"command"`
+	Args                 []string `toml:"args"`
+	ContextPath          string   `toml:"context_path"`
 }
 
 type Config struct {
-	ResearchDir    string        `toml:"research_dir"`
-	DefaultWorkDir string        `toml:"default_work_dir"`
-	DefaultAgent   string        `toml:"default_agent"`
-	SubmitKey      string        `toml:"submit_key"`
-	SessionsDir    string        `toml:"sessions_dir"`
-	FavoriteDirs   []string      `toml:"favorite_dirs"`
-	Agents         []AgentConfig `toml:"agents"`
-	ConfigPath     string        `toml:"-"`
+	ResearchDir          string        `toml:"research_dir"`
+	DefaultWorkDir       string        `toml:"default_work_dir"`
+	DefaultAgent         string        `toml:"default_agent"`
+	SubmitKey            string        `toml:"submit_key"`
+	SessionsDir          string        `toml:"sessions_dir"`
+	DangerouslySkipPerms bool          `toml:"dangerously_skip_permissions"`
+	Yolo                 bool          `toml:"yolo"`
+	FavoriteDirs         []string      `toml:"favorite_dirs"`
+	Agents               []AgentConfig `toml:"agents"`
+	ConfigPath           string        `toml:"-"`
 }
 
 // DefaultDataDir retorna o diretório raiz padrão do marshell (~/.marshell ou $MARSHELL_HOME).
@@ -244,9 +272,17 @@ func (c *Config) normalizeAndValidate() error {
 		return errors.New("nenhum agente configurado em [[agents]]")
 	}
 
+	globalYolo := c.DangerouslySkipPerms || c.Yolo
+	c.DangerouslySkipPerms = globalYolo
+	c.Yolo = globalYolo
+
 	seenAgents := make(map[string]struct{}, len(c.Agents))
 	for i := range c.Agents {
 		a := &c.Agents[i]
+		if globalYolo || a.DangerouslySkipPerms || a.Yolo {
+			a.DangerouslySkipPerms = true
+			a.Yolo = true
+		}
 		a.Name = strings.TrimSpace(a.Name)
 		if a.Name == "" {
 			return fmt.Errorf("agente #%d sem nome", i+1)

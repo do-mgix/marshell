@@ -144,20 +144,38 @@ func ExpandArgs(templates []string, req RunRequest, effectiveDir, model string) 
 
 func templatesMentionModel(templates []string) bool {
 	for _, arg := range templates {
-		if arg == "--model" || strings.HasPrefix(arg, "--model=") || strings.Contains(arg, "{{model}}") {
+		if arg == "--model" || arg == "-m" || strings.HasPrefix(arg, "--model=") || strings.Contains(arg, "{{model}}") {
 			return true
 		}
 	}
 	return false
 }
 
+func templatesMentionSkipPerms(templates []string) bool {
+	for _, arg := range templates {
+		if arg == "--dangerously-skip-permissions" {
+			return true
+		}
+	}
+	return false
+}
+
+func supportsSkipPermsBinary(command string) bool {
+	base := strings.ToLower(filepath.Base(strings.TrimSpace(command)))
+	return base == "agy" || base == "claude"
+}
+
 func (r *CLIRunner) buildArgs(req RunRequest, effectiveDir string) []string {
 	expanded := ExpandArgs(r.cfg.Args, req, effectiveDir, r.cfg.Model)
+	var prefix []string
+	if r.cfg.DangerouslySkipPerms && supportsSkipPermsBinary(r.cfg.Command) && !templatesMentionSkipPerms(r.cfg.Args) {
+		prefix = append(prefix, "--dangerously-skip-permissions")
+	}
 	if r.cfg.Model != "" && !templatesMentionModel(r.cfg.Args) {
-		withModel := make([]string, 0, len(expanded)+2)
-		withModel = append(withModel, "--model", r.cfg.Model)
-		withModel = append(withModel, expanded...)
-		return withModel
+		prefix = append(prefix, "--model", r.cfg.Model)
+	}
+	if len(prefix) > 0 {
+		return append(prefix, expanded...)
 	}
 	return expanded
 }
@@ -209,6 +227,9 @@ func (r *CLIRunner) prepareCmd(ctx context.Context, req RunRequest) (*exec.Cmd, 
 	}
 	if r.cfg.Model != "" {
 		cmd.Env = append(cmd.Env, "MARSHELL_MODEL="+r.cfg.Model)
+	}
+	if r.cfg.DangerouslySkipPerms {
+		cmd.Env = append(cmd.Env, "MARSHELL_YOLO=1", "MARSHELL_DANGEROUSLY_SKIP_PERMISSIONS=1")
 	}
 	return cmd, effectiveDir, nil
 }

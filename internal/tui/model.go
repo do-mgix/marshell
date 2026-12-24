@@ -172,6 +172,10 @@ type AppModel struct {
 	cmdCompIdx      int
 	cmdCompSelected bool
 
+	// Descoberta em cache de modelos disponíveis (aichat --list-models / agy models)
+	modelDiscoverer  func(ctx context.Context, command string) ([]agent.ModelOption, error)
+	discoveredModels map[string][]agent.ModelOption
+
 	statusMsg string
 	errMsg    string
 }
@@ -257,10 +261,12 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 		picker:        NewPickerModel(),
 		spin:          sp,
 		md:            NewMarkdownRenderer(78),
-		shellHistPath: shell.ResolveHistoryPath(),
-		shellHistIdx:  -1,
-		promptHistIdx: -1,
-		statusMsg:     "i=INSERT | Alt+w=CMD/AGENT | /=comandos | /?=ajuda | Ctrl+f=buscar | Ctrl+p=/dir | Ctrl+s=/session | Alt+1..9 | Ctrl+t/w",
+		shellHistPath:    shell.ResolveHistoryPath(),
+		shellHistIdx:     -1,
+		promptHistIdx:    -1,
+		modelDiscoverer:  agent.DiscoverModels,
+		discoveredModels: make(map[string][]agent.ModelOption),
+		statusMsg:        "i=INSERT | Alt+w=CMD/AGENT | /=comandos | /?=ajuda | Ctrl+f=buscar | Ctrl+p=/dir | Ctrl+a=/agent | Ctrl+s=/session | Alt+1..9 | Ctrl+t/w",
 	}
 	return m, nil
 }
@@ -359,6 +365,22 @@ func (m *AppModel) SetShellHistoryPath(path string) {
 	m.shellHistCache = nil
 	m.resetShellHistoryNav()
 	m.resetPromptShellHistoryNav()
+}
+
+// SetModelDiscoverer permite injetar a descoberta de modelos (ex: nos testes unitários).
+func (m *AppModel) SetModelDiscoverer(fn func(ctx context.Context, command string) ([]agent.ModelOption, error)) {
+	m.modelDiscoverer = fn
+	m.discoveredModels = make(map[string][]agent.ModelOption)
+}
+
+func (m *AppModel) activeAgentModel() string {
+	if m.session != nil && strings.TrimSpace(m.session.Meta.ActiveModel) != "" {
+		return m.session.Meta.ActiveModel
+	}
+	if a := m.currentAgentConfig(); a != nil {
+		return a.Model
+	}
+	return ""
 }
 
 func promptPlaceholderFor(t InputTarget) string {
@@ -808,6 +830,8 @@ func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.cmdIn.Focus()
 		m.refreshCommandCompletions()
 		return m, textinput.Blink
+	case "ctrl+a":
+		return m, m.openAgentPicker()
 	case "ctrl+p":
 		return m, m.openDirPicker()
 	case "ctrl+s":
@@ -1333,6 +1357,13 @@ func (m *AppModel) executeCommand(raw string) (tea.Model, tea.Cmd) {
 		if cmd.AgentName == "" {
 			return m, m.openAgentPicker()
 		}
+		if cmd.AgentModel != "" {
+			if err := m.switchAgentWithModel(cmd.AgentName, cmd.AgentModel); err != nil {
+				m.errMsg = err.Error()
+				return m, nil
+			}
+			return m, nil
+		}
 		if err := m.switchAgent(cmd.AgentName); err != nil {
 			m.errMsg = err.Error()
 			return m, nil
@@ -1489,22 +1520,79 @@ func (m *AppModel) openDirPicker() tea.Cmd {
 	return m.picker.Open("Telescope :dir — Selecionar work_dir (Dir Y)", items)
 }
 
+func (m *AppModel) modelsForCommand(command string) []agent.ModelOption {
+	key := strings.ToLower(strings.TrimSpace(command))
+	if key == "" {
+		return nil
+	}
+	if cached, ok := m.discoveredModels[key]; ok {
+		return cached
+	}
+	if m.modelDiscoverer == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	models, err := m.modelDiscoverer(ctx, command)
+	if err != nil {
+		// Guarda slice vazio para evitar retries bloqueantes a cada Ctrl+a se o binário não existir.
+		m.discoveredModels[key] = nil
+		return nil
+	}
+	m.discoveredModels[key] = models
+	return models
+}
+
 func (m *AppModel) openAgentPicker() tea.Cmd {
-	items := make([]PickerItem, 0, len(m.cfg.Agents))
+	items := make([]PickerItem, 0, len(m.cfg.Agents)*4)
+	curAgent := m.activeAgentName()
+	curModel := m.activeAgentModel()
+
 	for _, a := range m.cfg.Agents {
-		tag := fmt.Sprintf("%s/%s", a.Role, a.Mode)
-		if a.Name == m.activeAgentName() {
+		baseTag := fmt.Sprintf("%s/%s", a.Role, a.Mode)
+		if a.DangerouslySkipPerms {
+			baseTag += "/yolo"
+		}
+		tag := baseTag
+		if a.Name == curAgent && (curModel == "" || curModel == a.Model) {
 			tag += "*"
+		}
+		detail := a.Description
+		if a.Model != "" {
+			if detail != "" {
+				detail = fmt.Sprintf("[%s] %s", a.Model, detail)
+			} else {
+				detail = fmt.Sprintf("[%s]", a.Model)
+			}
 		}
 		items = append(items, PickerItem{
 			Label:  a.Name,
 			Value:  a.Name,
 			Tag:    tag,
-			Detail: a.Description,
+			Detail: detail,
 		})
+
+		for _, mo := range m.modelsForCommand(a.Command) {
+			mTag := baseTag
+			if a.Name == curAgent && curModel == mo.ID {
+				mTag += "*"
+			}
+			mDetail := mo.Display
+			if mDetail == "" || mDetail == mo.ID {
+				mDetail = a.Description
+			} else if strings.Contains(strings.ToLower(a.Description), "não recomendado") {
+				mDetail += " • não recomendado"
+			}
+			items = append(items, PickerItem{
+				Label:  fmt.Sprintf("%s :: %s", a.Name, mo.ID),
+				Value:  a.Name + "\x00" + mo.ID,
+				Tag:    mTag,
+				Detail: mDetail,
+			})
+		}
 	}
 	m.overlay = OverlayAgentPicker
-	return m.picker.Open("Selecionar Agente (:agent)", items)
+	return m.picker.Open("Selecionar Agente e Modelo (/agent • Ctrl+a)", items)
 }
 
 func (m *AppModel) openMarkdownPicker(kind OverlayKind, title string) tea.Cmd {
@@ -1579,7 +1667,11 @@ func (m *AppModel) updatePicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.statusMsg = fmt.Sprintf("work_dir alterado para %s", shortenHome(item.Value))
 		}
 	case OverlayAgentPicker:
-		if err := m.switchAgent(item.Value); err != nil {
+		if agentName, modelID, hasModel := strings.Cut(item.Value, "\x00"); hasModel {
+			if err := m.switchAgentWithModel(agentName, modelID); err != nil {
+				m.errMsg = err.Error()
+			}
+		} else if err := m.switchAgent(item.Value); err != nil {
 			m.errMsg = err.Error()
 		}
 	case OverlayDispatchPicker:
@@ -1618,9 +1710,36 @@ func (m *AppModel) switchAgent(name string) error {
 		return fmt.Errorf("agente %q não configurado", name)
 	}
 	m.session.Meta.ActiveAgent = ac.Name
+	m.session.Meta.ActiveModel = ac.Model
 	_ = m.sessions.SaveMeta(m.session)
-	m.statusMsg = fmt.Sprintf("Agente ativo: %s (%s) — dir: %s", ac.Name, ac.Role, shortenHome(m.activeDir()))
+	extra := ""
+	if ac.Model != "" {
+		extra += " | modelo: " + ac.Model
+	}
+	if ac.DangerouslySkipPerms {
+		extra += " [YOLO]"
+	}
+	m.statusMsg = fmt.Sprintf("Agente ativo: %s (%s)%s — dir: %s", ac.Name, ac.Role, extra, shortenHome(m.activeDir()))
 	return nil
+}
+
+func (m *AppModel) switchAgentWithModel(name, model string) error {
+	ac, ok := m.cfg.FindAgent(name)
+	if !ok {
+		return fmt.Errorf("agente %q não configurado", name)
+	}
+	model = strings.TrimSpace(model)
+	if model != "" && ac.Model != model {
+		ac.Model = model
+		m.runners[ac.Name] = agent.NewCLIRunner(*ac)
+		// Se havia processo persistente desse agente com o modelo antigo, encerra para aplicar o novo modelo.
+		for _, tab := range m.tabs {
+			if tab.AgentProc != nil && tab.AgentProcName == ac.Name {
+				m.closeTabAgentProc(tab)
+			}
+		}
+	}
+	return m.switchAgent(name)
 }
 
 func (m *AppModel) resolveMarkdownPath(rawPath string) string {
@@ -2104,13 +2223,23 @@ func isAgyAgent(ac *config.AgentConfig) bool {
 	return strings.HasPrefix(strings.ToLower(ac.Name), "agy")
 }
 
+func isAichatAgent(ac *config.AgentConfig) bool {
+	if ac == nil {
+		return false
+	}
+	if filepath.Base(strings.TrimSpace(ac.Command)) == "aichat" {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(ac.Name), "aichat")
+}
+
 func (m *AppModel) handleReset() (tea.Model, tea.Cmd) {
 	agentName := m.activeAgentName()
 	ac := m.currentAgentConfig()
 
-	// Para agentes agy (ou sem context_path próprio), rotaciona o session_id e arquiva
-	// o JSONL anterior em vez de tocar em pastas globais como ~/.gemini.
-	if isAgyAgent(ac) {
+	// Para agentes agy e aichat (sessão por session_id), rotaciona o session_id e arquiva
+	// o JSONL anterior em vez de tocar em pastas globais como ~/.gemini ou ~/.marshell.
+	if isAgyAgent(ac) || isAichatAgent(ac) {
 		m.closeAllAgentProcs()
 		oldID := m.session.Meta.ID
 		archived, fresh, err := m.sessions.RotateSession(m.session)
@@ -2372,6 +2501,7 @@ Orquestrador TUI de subagentes com separação explícita de diretórios:
 - `+"`/`"+` — entrar em `+"`COMMAND`"+` com autocompletion (`+"`Tab`"+` completa, `+"`↑`/`↓`"+` navega)
 - `+"`/?`"+` — abrir esta ajuda
 - `+"`Ctrl+p`"+` — picker fuzzy Telescope (`+"`/dir`"+`)
+- `+"`Ctrl+a`"+` — picker fuzzy de agentes e modelos (`+"`/agent`"+`, inclui `+"`aichat --list-models`"+` e `+"`agy models`"+`)
 - `+"`Ctrl+s`"+` — picker fuzzy de sessões (`+"`/session list`"+`)
 - `+"`Ctrl+c`"+` — cancela comando/turno ativo ou encerra o marshell
 
@@ -2466,13 +2596,18 @@ func (m *AppModel) renderStatusLine() string {
 
 	agentStyle := m.styles.AgentCode
 	roleName := config.RoleCode
+	isYolo := false
 	if a := m.currentAgentConfig(); a != nil {
 		roleName = a.Role
+		isYolo = a.DangerouslySkipPerms
 		if a.Role == config.RoleResearch {
 			agentStyle = m.styles.AgentResearch
 		}
 	}
 	agentLabel := fmt.Sprintf("%s (%s)", m.activeAgentName(), roleName)
+	if isYolo {
+		agentLabel += " [YOLO]"
+	}
 	agentBadge := agentStyle.Render(agentLabel)
 
 	sep := m.styles.Dim.Render(" | ")

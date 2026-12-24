@@ -36,7 +36,7 @@ func AllCommandSpecs() []CommandSpec {
 		{Name: "help", Insert: "help", Usage: "/help", Description: "Exibe a ajuda completa (alias: /h, /?)"},
 		{Name: "h", Insert: "h", Usage: "/h", Description: "Alias curto para /help"},
 		{Name: "dir", Insert: "dir", Usage: "/dir [caminho]", Description: "Troca work_dir (sem argumento abre picker Telescope)"},
-		{Name: "agent", Insert: "agent", Usage: "/agent [nome]", Description: "Alterna o agente ativo (sem argumento abre picker fuzzy)"},
+		{Name: "agent", Insert: "agent", Usage: "/agent [nome] [modelo]", Description: "Alterna agente/modelo ativo (Ctrl+a abre picker com modelos do aichat e agy)"},
 		{Name: "dispatch", Insert: "dispatch ", Usage: "/dispatch <agente> [arquivo.md]", Description: "Despacha um .md de pesquisa para um subagente no work_dir", NeedsArg: true},
 		{Name: "view", Insert: "view", Usage: "/view [arquivo.md]", Description: "Visualiza um arquivo .md em uma sub-página (alias: /open)"},
 		{Name: "open", Insert: "open", Usage: "/open [arquivo.md]", Description: "Alias para /view"},
@@ -219,6 +219,7 @@ type Command struct {
 	ShellCmd      string
 	DirPath       string
 	AgentName     string
+	AgentModel    string
 	FilePath      string
 	SessionAction string // "new" | "list" | "load" | "title"
 	SessionID     string
@@ -281,12 +282,15 @@ func ParseCommand(input string) (Command, error) {
 		return cmd, nil
 
 	case "agent":
-		if len(args) > 1 {
-			return Command{}, errors.New("uso: /agent [nome]")
+		if len(args) > 2 {
+			return Command{}, errors.New("uso: /agent [nome] [modelo]")
 		}
 		cmd := Command{Kind: CmdAgent, Raw: raw}
-		if len(args) == 1 {
+		if len(args) >= 1 {
 			cmd.AgentName = args[0]
+		}
+		if len(args) == 2 {
+			cmd.AgentModel = args[1]
 		}
 		return cmd, nil
 

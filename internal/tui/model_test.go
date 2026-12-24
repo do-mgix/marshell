@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,6 +66,7 @@ func newTestAppModel(t *testing.T) (*AppModel, string, string) {
 		t.Fatalf("NewAppModel error: %v", err)
 	}
 	m.SetShellHistoryPath(filepath.Join(tmp, ".bash_history"))
+	m.SetModelDiscoverer(nil)
 	m.Update(tea.WindowSizeMsg{Width: 180, Height: 30})
 	return m, researchDir, workDir
 }
@@ -958,5 +960,115 @@ func TestSlashCommandsAutocompleteHelpAndCtrlFSearch(t *testing.T) {
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if len(m.searchLines) == 0 {
 		t.Fatalf("expected Ctrl+f search to find 'dispatch' in help buffer, errMsg=%q", m.errMsg)
+	}
+}
+
+func TestCtrlAAgentPickerDiscoversAichatAndAgyModelsAndYolo(t *testing.T) {
+	tmp := t.TempDir()
+	researchDir := filepath.Join(tmp, "docs")
+	workDir := filepath.Join(tmp, "work")
+	_ = os.MkdirAll(researchDir, 0o755)
+	_ = os.MkdirAll(workDir, 0o755)
+
+	cfg := &config.Config{
+		ResearchDir:  researchDir,
+		DefaultAgent: "research",
+		SubmitKey:    "enter",
+		SessionsDir:  filepath.Join(tmp, "sessions"),
+		Agents: []config.AgentConfig{
+			{
+				Name:                 "research",
+				Role:                 config.RoleResearch,
+				Mode:                 config.ModeStream,
+				Type:                 "cli",
+				Command:              "agy",
+				DangerouslySkipPerms: true,
+				Yolo:                 true,
+				Args:                 []string{"-p", "{{prompt}}"},
+			},
+			{
+				Name:        "aichat-research",
+				Role:        config.RoleResearch,
+				Mode:        config.ModeStream,
+				Type:        "cli",
+				Command:     "aichat",
+				Description: "Pesquisa via aichat",
+				Args:        []string{"-s", "{{session_id}}", "--save-session", "{{prompt}}"},
+			},
+			{
+				Name:        "aichat-code",
+				Role:        config.RoleCode,
+				Mode:        config.ModeStream,
+				Type:        "cli",
+				Command:     "aichat",
+				Description: "Código via aichat (não recomendado)",
+				Args:        []string{"-s", "{{session_id}}", "--save-session", "{{prompt}}"},
+			},
+		},
+	}
+
+	if origWD, err := os.Getwd(); err == nil {
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+	}
+	m, err := NewAppModel(cfg, workDir)
+	if err != nil {
+		t.Fatalf("NewAppModel error: %v", err)
+	}
+	m.SetShellHistoryPath(filepath.Join(tmp, ".bash_history"))
+	m.SetModelDiscoverer(func(_ context.Context, command string) ([]agent.ModelOption, error) {
+		switch command {
+		case "agy":
+			return []agent.ModelOption{
+				{ID: "gemini-4-neon-high", Display: "Gemini Neon (High)"},
+			}, nil
+		case "aichat":
+			return []agent.ModelOption{
+				{ID: "gemini:gemini-3.5-flash", Display: "gemini:gemini-3.5-flash"},
+				{ID: "gemini:gemini-pro-latest", Display: "gemini:gemini-pro-latest"},
+			}, nil
+		}
+		return nil, nil
+	})
+	m.Update(tea.WindowSizeMsg{Width: 160, Height: 30})
+	defer m.Cleanup()
+
+	// Statusline exibe indicador [YOLO] quando dangerously_skip_permissions está ativo.
+	if !strings.Contains(m.renderStatusLine(), "[YOLO]") {
+		t.Fatalf("expected [YOLO] badge in statusline, got %q", m.renderStatusLine())
+	}
+
+	// Ctrl+a abre o picker /agent contendo os agentes e todos os modelos descobertos.
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlA})
+	if m.overlay != OverlayAgentPicker {
+		t.Fatalf("expected OverlayAgentPicker on Ctrl+a, got %v", m.overlay)
+	}
+
+	foundAgyModel := false
+	foundAichatResModel := false
+	foundAichatCodeWarn := false
+	for _, it := range m.picker.All {
+		if it.Label == "research :: gemini-4-neon-high" && strings.Contains(it.Tag, "yolo") {
+			foundAgyModel = true
+		}
+		if it.Label == "aichat-research :: gemini:gemini-3.5-flash" {
+			foundAichatResModel = true
+		}
+		if it.Label == "aichat-code :: gemini:gemini-pro-latest" && strings.Contains(it.Detail, "não recomendado") {
+			foundAichatCodeWarn = true
+		}
+	}
+	if !foundAgyModel || !foundAichatResModel || !foundAichatCodeWarn {
+		t.Fatalf("missing expected model entries in picker: agy=%v aichatRes=%v aichatCode=%v items=%+v",
+			foundAgyModel, foundAichatResModel, foundAichatCodeWarn, m.picker.All)
+	}
+
+	// Filtra e seleciona um modelo específico do aichat-research.
+	for _, r := range "aichat-research :: gemini:gemini-3.5-flash" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.activeAgentName() != "aichat-research" || m.activeAgentModel() != "gemini:gemini-3.5-flash" {
+		t.Fatalf("expected active aichat-research with gemini:gemini-3.5-flash, got agent=%q model=%q",
+			m.activeAgentName(), m.activeAgentModel())
 	}
 }

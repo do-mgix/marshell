@@ -71,7 +71,8 @@ Na primeira execução, o `marshell` cria `~/.marshell/config.toml` automaticame
   - `"stream"`: captura `stdout` + `stderr` em tempo real no viewport com renderização Markdown (`glamour`) e spinner discreto na statusline.
   - `"interactive"`: pausa a TUI e entrega o TTY limpo ao subagente via `tea.ExecProcess` (útil para confirmações interativas no `agy`), retomando o `marshell` ao encerrar.
 - `command`: binário executável (executado diretamente via `exec.Command`, sem shell injection).
-- `model`: opcional — quando definido, o `marshell` injeta automaticamente `--model <model>` na chamada ao `agy` (liste os modelos disponíveis com `agy models`).
+- `model`: opcional — quando definido, o `marshell` injeta automaticamente `--model <model>` na chamada ao CLI (`agy`, `aichat`, etc.). Você também pode alternar agente + modelo em tempo real via `Ctrl+a` (que lista automaticamente `agy models` e `aichat --list-models`).
+- `dangerously_skip_permissions` (alias `yolo`): opcional (padrão `false`) — pode ser definido **por agente** dentro de `[[agents]]` ou **globalmente** no topo do `config.toml` (aplicando a todos os agentes suportados como `agy`/`claude` — **use com cautela, pois aprova ferramentas sem confirmação**). Quando ativo, exibe `[YOLO]` na statusline e no picker `Ctrl+a`.
 - `args`: lista de argumentos com placeholders seguros:
   - `{{prompt}}` — prompt digitado ou payload do `:dispatch`
   - `{{dir}}` — diretório efetivo da execução (`research_dir` ou `work_dir`)
@@ -89,6 +90,10 @@ research_dir = "~/.marshell/docs"
 submit_key = "enter" # "enter" | "ctrl+s" | "ctrl+enter"
 default_agent = "research"
 
+# ATENÇÃO (RISCO): ativa --dangerously-skip-permissions (yolo) para TODOS os agentes suportados
+# dangerously_skip_permissions = false
+# yolo = false
+
 favorite_dirs = [
   "~/.marshell/docs",
   "~/marshell",
@@ -100,7 +105,8 @@ role = "research"
 mode = "stream"
 description = "Agente de pesquisa e planejamento em Markdown via agy (~/.marshell/docs)"
 command = "agy"
-# model = "gemini-4-neon-high" # opcional (veja: agy models)
+# model = "gemini-4-neon-high" # opcional (veja: Ctrl+a ou agy models)
+# dangerously_skip_permissions = false # ou yolo = false
 args = ["-p", "{{prompt}}"]
 
 [[agents]]
@@ -109,8 +115,27 @@ role = "code"
 mode = "interactive"
 description = "Agente de código interativo via agy com TTY dedicado (Dir Y)"
 command = "agy"
-# model = "gemini-4-neon-high" # opcional (veja: agy models)
+# model = "gemini-4-neon-high" # opcional (veja: Ctrl+a ou agy models)
+# dangerously_skip_permissions = false # ou yolo = false
 args = ["-i", "{{prompt}}"]
+
+[[agents]]
+name = "aichat-research"
+role = "research"
+mode = "stream"
+description = "Agente de pesquisa leve via aichat (streaming com sessão por ID)"
+command = "aichat"
+# model = "gemini:gemini-3.5-flash" # veja: Ctrl+a ou aichat --list-models
+args = ["-s", "{{session_id}}", "--save-session", "{{prompt}}"]
+
+[[agents]]
+name = "aichat-code"
+role = "code"
+mode = "stream"
+description = "Agente de código via aichat (não recomendado — sem edição autônoma de arquivos)"
+command = "aichat"
+# model = "gemini:gemini-3.1-pro-preview"
+args = ["-s", "{{session_id}}", "--save-session", "{{prompt}}"]
 ```
 
 > **Nota sobre `--conversation` no `agy`:** o `agy` suporta `--conversation <id>` (`-r`) para retomar uma conversa já existente por UUID, mas retorna erro se o ID ainda não existir. Por isso o template padrão usa `-p "{{prompt}}"` (modo stream) e `-i "{{prompt}}"` (modo interativo), mantendo `{{session_id}}` disponível para wrappers ou scripts que gerenciem IDs de conversa.
@@ -164,6 +189,7 @@ Exibida na barra inferior em qualquer modo (incluindo o modo `CMD`/`AGENT`, a su
 | `/` | Entra em `COMMAND` com autocompletion de comandos e argumentos (`Tab` completa, `↑`/`↓` navega) |
 | `/?` | Abre a ajuda completa com todos os comandos de `/` |
 | `Ctrl+p` | Abre o picker fuzzy Telescope de diretórios (`/dir`) |
+| `Ctrl+a` | Abre o picker fuzzy de agentes e modelos (`/agent`, listando `agy models` e `aichat --list-models`) |
 | `Ctrl+s` | Abre o picker fuzzy de sessões persistidas (`/session list`) |
 | `Ctrl+c` | Cancela o comando/agente ativo (`SIGTERM` → `SIGKILL` no process group) ou sai se ocioso |
 | `Esc` | Sai do modo atual / fecha picker fuzzy (sem fechar a sub-página ativa) |
@@ -171,7 +197,7 @@ Exibida na barra inferior em qualquer modo (incluindo o modo `CMD`/`AGENT`, a su
 ### Comandos `/` (TUI com autocompletion)
 - `/?` / `/help` / `/h` — Abre a ajuda completa com todos os comandos possíveis de `/`.
 - `/dir [caminho]` — Troca `work_dir` (sem argumentos abre picker Telescope com favoritos, histórico recente e subdiretórios).
-- `/agent [nome]` — Alterna o agente ativo (sem argumentos abre picker fuzzy).
+- `/agent [nome] [modelo]` — Alterna o agente/modelo ativo (sem argumentos ou via `Ctrl+a` abre picker fuzzy com todos os modelos de `agy` e `aichat`).
 - `/dispatch <agente> [arquivo.md]` — Despacha um `.md` de `~/.marshell/docs` para um subagente rodando no `work_dir`.
 - `/view [arquivo.md]` (ou `/open`) — Abre um `.md` em uma sub-página com renderização Glamour.
 - `/reset` — Rotaciona o `session_id` e arquiva o JSONL anterior (no `agy`) ou limpa/arquiva `context_path` (em outros agentes), sem chamar LLM.

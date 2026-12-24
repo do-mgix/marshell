@@ -66,8 +66,16 @@ func TestParseCommandValid(t *testing.T) {
 		{
 			input: "/agent claude",
 			check: func(t *testing.T, cmd Command) {
-				if cmd.Kind != CmdAgent || cmd.AgentName != "claude" {
+				if cmd.Kind != CmdAgent || cmd.AgentName != "claude" || cmd.AgentModel != "" {
 					t.Fatalf("unexpected agent cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: "/agent aichat-research gemini:gemini-3.5-flash",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdAgent || cmd.AgentName != "aichat-research" || cmd.AgentModel != "gemini:gemini-3.5-flash" {
+					t.Fatalf("unexpected agent+model cmd: %+v", cmd)
 				}
 			},
 		},
@@ -191,7 +199,7 @@ func TestParseCommandErrors(t *testing.T) {
 		"/session title",
 		"/session foo",
 		"/reset extra",
-		"/agent a b",
+		"/agent a b c",
 		`/dir "unterminated`,
 		"/desconhecido",
 	}

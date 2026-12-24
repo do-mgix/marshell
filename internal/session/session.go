@@ -54,6 +54,7 @@ type SessionMeta struct {
 	ResearchDir string    `json:"research_dir"`
 	WorkDir     string    `json:"work_dir"`
 	ActiveAgent string    `json:"active_agent"`
+	ActiveModel string    `json:"active_model,omitempty"`
 }
 
 // HasTitle indica se a sessão possui um título definido (gerado do prompt inicial ou nomeado).

@@ -11,7 +11,12 @@ submit_key = "enter"
 # Agente padrão ao iniciar (opcional; se vazio, usa o primeiro agente configurado)
 default_agent = "research"
 
-# Diretórios favoritos exibidos no picker Telescope (:dir ou Ctrl+p)
+# ATENÇÃO (RISCO): ativa --dangerously-skip-permissions (yolo) para TODOS os agentes suportados (agy/claude).
+# Use apenas se aceitar aprovação automática de todas as ações/ferramentas sem confirmação.
+# dangerously_skip_permissions = false
+# yolo = false
+
+# Diretórios favoritos exibidos no picker Telescope (/dir ou Ctrl+p)
 favorite_dirs = [
   "~/.marshell/docs",
   "~/projetos",
@@ -19,16 +24,17 @@ favorite_dirs = [
 
 # Definição dos subagentes
 # Campos:
-#   name         -> identificador usado em :agent e :dispatch
-#   role         -> "research" (roda em research_dir / Dir X) ou "code" (roda em work_dir / Dir Y)
-#   mode         -> "stream" (captura stdout/stderr no viewport) ou "interactive" (entrega TTY via ExecProcess)
-#   command      -> binário executável (ex: "agy")
-#   model        -> modelo opcional (quando definido, injeta automaticamente --model <model>)
-#   args         -> argumentos passados diretamente ao exec.Command (sem shell injection).
-#                   Placeholders disponíveis:
-#                     {{prompt}}, {{dir}}, {{research_dir}}, {{work_dir}},
-#                     {{context_file}}, {{spec_file}}, {{session_id}}, {{model}}
-#   context_path -> caminho opcional para agentes não-agy (no agy, :reset rotaciona o session_id com segurança)
+#   name                         -> identificador usado em /agent (Ctrl+a) e /dispatch
+#   role                         -> "research" (roda em research_dir) ou "code" (roda em work_dir)
+#   mode                         -> "stream" (captura stdout/stderr no viewport) ou "interactive" (entrega TTY via ExecProcess)
+#   command                      -> binário executável (ex: "agy", "aichat", "claude")
+#   model                        -> modelo opcional (quando definido, injeta automaticamente --model <model>)
+#   dangerously_skip_permissions -> (ou alias `yolo`) ativa --dangerously-skip-permissions apenas neste agente (risco)
+#   args                         -> argumentos passados diretamente ao exec.Command (sem shell injection).
+#                                   Placeholders disponíveis:
+#                                     {{prompt}}, {{dir}}, {{research_dir}}, {{work_dir}},
+#                                     {{context_file}}, {{spec_file}}, {{session_id}}, {{model}}
+#   context_path                 -> caminho opcional para agentes não-agy/aichat
 
 [[agents]]
 name = "research"
@@ -36,7 +42,8 @@ role = "research"
 mode = "stream"
 description = "Agente de pesquisa e planejamento em Markdown via agy (~/.marshell/docs)"
 command = "agy"
-# model = "gemini-4-neon-high" # opcional (veja opções em: agy models)
+# model = "gemini-4-neon-high" # opcional (veja opções em: Ctrl+a ou agy models)
+# dangerously_skip_permissions = false # ou yolo = false
 args = ["-p", "{{prompt}}"]
 
 [[agents]]
@@ -45,6 +52,25 @@ role = "code"
 mode = "interactive"
 description = "Agente de código interativo via agy com TTY dedicado (Dir Y)"
 command = "agy"
-# model = "gemini-4-neon-high" # opcional (veja opções em: agy models)
+# model = "gemini-4-neon-high"
+# dangerously_skip_permissions = false # ou yolo = false
 args = ["-i", "{{prompt}}"]
 # Nota: se preferir abrir o agy sem prompt inicial no modo interativo, use args = []
+
+[[agents]]
+name = "aichat-research"
+role = "research"
+mode = "stream"
+description = "Agente de pesquisa leve via aichat (streaming com sessão por ID)"
+command = "aichat"
+# model = "gemini:gemini-3.5-flash" # veja opções em: Ctrl+a ou aichat --list-models
+args = ["-s", "{{session_id}}", "--save-session", "{{prompt}}"]
+
+[[agents]]
+name = "aichat-code"
+role = "code"
+mode = "stream"
+description = "Agente de código via aichat (não recomendado — sem edição autônoma de arquivos)"
+command = "aichat"
+# model = "gemini:gemini-3.1-pro-preview"
+args = ["-s", "{{session_id}}", "--save-session", "{{prompt}}"]

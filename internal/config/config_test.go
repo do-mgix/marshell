@@ -37,8 +37,8 @@ func TestLoadAndDefaults(t *testing.T) {
 	if !strings.HasSuffix(cfg.SessionsDir, filepath.Join(".marshell", "sessions")) {
 		t.Fatalf("expected default sessions_dir ending in .marshell/sessions, got %q", cfg.SessionsDir)
 	}
-	if len(cfg.Agents) != 2 {
-		t.Fatalf("expected 2 default agy agents, got %d", len(cfg.Agents))
+	if len(cfg.Agents) != 4 {
+		t.Fatalf("expected 4 default agents (agy + aichat), got %d", len(cfg.Agents))
 	}
 
 	res, ok := cfg.FindAgent("research")
@@ -49,6 +49,16 @@ func TestLoadAndDefaults(t *testing.T) {
 	code, ok := cfg.FindAgent("agy-code")
 	if !ok || code.Command != "agy" || code.Role != RoleCode || code.Mode != ModeInteractive {
 		t.Fatalf("unexpected agy-code agent: %+v (ok=%v)", code, ok)
+	}
+
+	aiRes, ok := cfg.FindAgent("aichat-research")
+	if !ok || aiRes.Command != "aichat" || aiRes.Role != RoleResearch || aiRes.Mode != ModeStream {
+		t.Fatalf("unexpected aichat-research agent: %+v (ok=%v)", aiRes, ok)
+	}
+
+	aiCode, ok := cfg.FindAgent("aichat-code")
+	if !ok || aiCode.Command != "aichat" || aiCode.Role != RoleCode || !strings.Contains(strings.ToLower(aiCode.Description), "não recomendado") {
+		t.Fatalf("unexpected aichat-code agent: %+v (ok=%v)", aiCode, ok)
 	}
 }
 
@@ -182,5 +192,71 @@ func TestEnsureResearchInstructionsCreatesOnceAndPreservesCustom(t *testing.T) {
 	after, _ := os.ReadFile(path)
 	if string(after) != "# Custom Research Rules" {
 		t.Fatalf("expected custom GEMINI.md preserved, got %q", string(after))
+	}
+}
+
+func TestDangerouslySkipPermissionsPerAgentAndGlobal(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Por agente (dangerously_skip_permissions ou alias yolo).
+	perAgentPath := filepath.Join(tmp, "per_agent.toml")
+	perAgentTOML := `
+[[agents]]
+name = "research"
+role = "research"
+command = "agy"
+yolo = true
+
+[[agents]]
+name = "agy-code"
+role = "code"
+command = "agy"
+`
+	if err := os.WriteFile(perAgentPath, []byte(perAgentTOML), 0o644); err != nil {
+		t.Fatalf("write per_agent.toml: %v", err)
+	}
+	cfg1, err := Load(perAgentPath)
+	if err != nil {
+		t.Fatalf("Load per_agent.toml error: %v", err)
+	}
+	if cfg1.DangerouslySkipPerms || cfg1.Yolo {
+		t.Fatal("expected global yolo false when only per-agent is set")
+	}
+	if !cfg1.Agents[0].DangerouslySkipPerms || !cfg1.Agents[0].Yolo {
+		t.Fatalf("expected research yolo enabled, got %+v", cfg1.Agents[0])
+	}
+	if cfg1.Agents[1].DangerouslySkipPerms {
+		t.Fatalf("expected agy-code yolo disabled, got %+v", cfg1.Agents[1])
+	}
+
+	// 2. Global (todos yolo).
+	globalPath := filepath.Join(tmp, "global.toml")
+	globalTOML := `
+dangerously_skip_permissions = true
+
+[[agents]]
+name = "research"
+role = "research"
+command = "agy"
+
+[[agents]]
+name = "agy-code"
+role = "code"
+command = "agy"
+`
+	if err := os.WriteFile(globalPath, []byte(globalTOML), 0o644); err != nil {
+		t.Fatalf("write global.toml: %v", err)
+	}
+	cfg2, err := Load(globalPath)
+	if err != nil {
+		t.Fatalf("Load global.toml error: %v", err)
+	}
+	if !cfg2.DangerouslySkipPerms || !cfg2.Yolo {
+		t.Fatal("expected global yolo true")
+	}
+	for _, a := range cfg2.Agents {
+		if !a.DangerouslySkipPerms || !a.Yolo {
+			t.Fatalf("expected global yolo propagated to %s, got %+v", a.Name, a)
+		}
 	}
 }

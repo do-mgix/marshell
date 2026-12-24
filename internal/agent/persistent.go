@@ -220,6 +220,9 @@ func (r *CLIRunner) buildPersistentArgs(req RunRequest, effectiveDir string) []s
 
 	expanded := ExpandArgs(filtered, req, effectiveDir, r.cfg.Model)
 	var out []string
+	if r.cfg.DangerouslySkipPerms && supportsSkipPermsBinary(r.cfg.Command) && !templatesMentionSkipPerms(filtered) {
+		out = append(out, "--dangerously-skip-permissions")
+	}
 	if r.cfg.Model != "" && !templatesMentionModel(filtered) {
 		out = append(out, "--model", r.cfg.Model)
 	}
@@ -267,6 +270,9 @@ func (r *CLIRunner) StartPersistent(req RunRequest) (*PersistentSession, error) 
 	)
 	if r.cfg.Model != "" {
 		cmd.Env = append(cmd.Env, "MARSHELL_MODEL="+r.cfg.Model)
+	}
+	if r.cfg.DangerouslySkipPerms {
+		cmd.Env = append(cmd.Env, "MARSHELL_YOLO=1", "MARSHELL_DANGEROUSLY_SKIP_PERMISSIONS=1")
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
