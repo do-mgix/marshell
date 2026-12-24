@@ -63,6 +63,7 @@ func newTestAppModel(t *testing.T) (*AppModel, string, string) {
 	if err != nil {
 		t.Fatalf("NewAppModel error: %v", err)
 	}
+	m.SetShellHistoryPath(filepath.Join(tmp, ".bash_history"))
 	m.Update(tea.WindowSizeMsg{Width: 180, Height: 30})
 	return m, researchDir, workDir
 }
@@ -444,5 +445,120 @@ func TestCtrlPRealChdirShellAndCwdFile(t *testing.T) {
 	defer m.Cleanup()
 	if m.shellDir != targetDir {
 		t.Fatalf("expected :! shellDir %s, got %s", targetDir, m.shellDir)
+	}
+}
+
+func TestPromptBoxHiddenUntilFirstInputAndSingleGreaterPrompt(t *testing.T) {
+	m, _, _ := newTestAppModel(t)
+
+	// Antes do primeiro input: input box escondida e viewport aproveita espaço extra (height - 2).
+	if m.showPromptBox() {
+		t.Fatal("expected prompt box hidden before first input")
+	}
+	if m.viewport.Height != 28 {
+		t.Fatalf("expected viewport height 28 without prompt box, got %d", m.viewport.Height)
+	}
+	initialView := m.View()
+	if strings.Contains(initialView, "Digite um prompt...") {
+		t.Fatalf("prompt box should not be rendered before first input:\n%s", initialView)
+	}
+	if !strings.Contains(initialView, "[NORMAL]") {
+		t.Fatalf("expected statusline badges visible below viewport:\n%s", initialView)
+	}
+
+	// Ao pressionar 'i', input box aparece com apenas um "> ".
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	if !m.showPromptBox() || m.mode != ModeInsert {
+		t.Fatalf("expected prompt box visible in ModeInsert, mode=%v", m.mode)
+	}
+	if m.viewport.Height != 23 {
+		t.Fatalf("expected viewport height 23 with prompt box visible, got %d", m.viewport.Height)
+	}
+	promptRendered := m.promptIn.View()
+	if strings.Contains(promptRendered, "❯") {
+		t.Fatalf("did not expect old prompt glyph ❯ in %q", promptRendered)
+	}
+	if got := strings.Count(promptRendered, "> "); got != 1 {
+		t.Fatalf("expected exactly one '> ' prompt in input box, got %d:\n%s", got, promptRendered)
+	}
+
+	// Esc sem digitar nada volta a esconder a input box.
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.showPromptBox() {
+		t.Fatal("expected prompt box hidden again after Esc with empty input")
+	}
+
+	// Primeiro input revela a input box permanentemente na sessão.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	for _, r := range "oi" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd == nil {
+		t.Fatalf("expected agent cmd on submit, errMsg=%q", m.errMsg)
+	}
+	defer m.Cleanup()
+	if !m.showPromptBox() || m.mode != ModeNormal {
+		t.Fatalf("expected prompt box to stay visible after first input, revealed=%v mode=%v", m.promptRevealed, m.mode)
+	}
+}
+
+func TestShellCommandSharesTerminalHistory(t *testing.T) {
+	m, _, _ := newTestAppModel(t)
+	histFile := filepath.Join(t.TempDir(), ".bash_history")
+	seed := "git status\ngo test ./...\ngit diff --stat\n"
+	if err := os.WriteFile(histFile, []byte(seed), 0o600); err != nil {
+		t.Fatalf("seed history: %v", err)
+	}
+	m.SetShellHistoryPath(histFile)
+
+	// Entra em COMMAND, digita "!" e navega com Up/Down pelo histórico do terminal.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{':'}})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'!'}})
+
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if got := m.cmdIn.Value(); got != "! git diff --stat" {
+		t.Fatalf("1st Up expected '! git diff --stat', got %q", got)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if got := m.cmdIn.Value(); got != "! go test ./..." {
+		t.Fatalf("2nd Up expected '! go test ./...', got %q", got)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if got := m.cmdIn.Value(); got != "! git diff --stat" {
+		t.Fatalf("Down expected '! git diff --stat', got %q", got)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if got := m.cmdIn.Value(); got != "!" {
+		t.Fatalf("Down to draft expected '!', got %q", got)
+	}
+
+	// Busca por prefixo "!git" deve filtrar apenas comandos iniciados por "git".
+	for _, r := range "git" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if got := m.cmdIn.Value(); got != "! git diff --stat" {
+		t.Fatalf("prefix Up 1 expected '! git diff --stat', got %q", got)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if got := m.cmdIn.Value(); got != "! git status" {
+		t.Fatalf("prefix Up 2 expected '! git status', got %q", got)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Executar :! grava o comando no mesmo arquivo de histórico do terminal.
+	_, cmd := m.executeCommand(":! echo from-marshell")
+	if cmd == nil {
+		t.Fatalf("expected shell cmd, errMsg=%q", m.errMsg)
+	}
+	defer m.Cleanup()
+
+	data, err := os.ReadFile(histFile)
+	if err != nil {
+		t.Fatalf("read histFile: %v", err)
+	}
+	if !strings.Contains(string(data), "echo from-marshell\n") {
+		t.Fatalf("expected executed :! command persisted in terminal history, got:\n%s", string(data))
 	}
 }

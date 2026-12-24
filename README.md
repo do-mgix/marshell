@@ -154,7 +154,7 @@ Exibida na barra inferior em qualquer modo (incluindo o título resumido da sess
 | `Esc` | Fecha overlay ativo / volta do `:!cmd` ou `:view` para a conversa |
 
 ### Comandos `:`
-- `:! <cmd>` — Executa `<cmd>` via `sh -c` no `work_dir` atual em overlay paginado de texto puro.
+- `:! <cmd>` — Executa `<cmd>` via `sh -c` no `work_dir` atual em overlay paginado de texto puro, compartilhando o mesmo histórico do terminal (`$HISTFILE` / `~/.bash_history` / `~/.zsh_history` / `fish_history`, com navegação por `↑`/`↓` e filtro por prefixo).
 - `:dir [caminho]` — Troca `work_dir` (sem argumentos abre picker Telescope com favoritos, histórico recente e subdiretórios).
 - `:agent [nome]` — Alterna o agente ativo (sem argumentos abre picker fuzzy).
 - `:dispatch <agente> [arquivo.md]` — Despacha um `.md` do Dir X para um subagente rodando no Dir Y.

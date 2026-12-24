@@ -136,10 +136,18 @@ type AppModel struct {
 	streamRendered   string
 	streamLastRender time.Time
 
-	// Estado auxiliar para pickers, integração de cwd e confirmação segura de work_dir
+	// Estado auxiliar para pickers, integração de cwd, visibilidade do prompt e confirmação de work_dir
 	pendingDispatchAgent string
 	pendingWorkDir       string
 	cwdFile              string
+	promptRevealed       bool
+
+	// Histórico compartilhado do terminal para :!cmd
+	shellHistPath    string
+	shellHistCache   []string
+	shellHistMatches []string
+	shellHistIdx     int
+	shellHistDraft   string
 
 	// Busca no buffer ativo (/ + n/N)
 	searchQuery string
@@ -191,10 +199,16 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 	}
 
 	ta := textarea.New()
-	ta.Placeholder = "Pressione i para digitar um prompt... (Esc volta para NORMAL)"
+	ta.Placeholder = "Digite um prompt... (Esc volta para NORMAL)"
 	ta.SetHeight(3)
 	ta.ShowLineNumbers = false
-	ta.Prompt = "❯ "
+	ta.EndOfBufferCharacter = ' '
+	ta.SetPromptFunc(2, func(lineIdx int) string {
+		if lineIdx == 0 {
+			return "> "
+		}
+		return "  "
+	})
 	ta.Blur()
 
 	ci := textinput.New()
@@ -224,6 +238,8 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 		md:              NewMarkdownRenderer(78),
 		autoScroll:      true,
 		shellAutoScroll: true,
+		shellHistPath:   shell.ResolveHistoryPath(),
+		shellHistIdx:    -1,
 		statusMsg:       fmt.Sprintf("Sessão %s pronta. i=INSERT | :=COMMAND | Ctrl+p=:dir | :help", sess.Meta.ID),
 	}
 	m.refreshMainView(true)
@@ -307,6 +323,17 @@ func (m *AppModel) WorkDir() string {
 func (m *AppModel) SetCwdFile(path string) {
 	m.cwdFile = strings.TrimSpace(path)
 	m.persistCwdFile()
+}
+
+// SetShellHistoryPath define um caminho customizado para o arquivo de histórico de :!cmd.
+func (m *AppModel) SetShellHistoryPath(path string) {
+	m.shellHistPath = strings.TrimSpace(path)
+	m.shellHistCache = nil
+	m.resetShellHistoryNav()
+}
+
+func (m *AppModel) showPromptBox() bool {
+	return m.promptRevealed || m.mode == ModeInsert
 }
 
 func (m *AppModel) persistCwdFile() {
@@ -405,8 +432,13 @@ func (m *AppModel) relayout() {
 	}
 
 	// Layout principal:
-	// 1 statusline + viewport + 5 promptBox + 1 bottomBar
-	vpHeight := max(3, m.height-7)
+	// Sem promptBox (antes do primeiro input): viewport + 1 statusline + 1 bottomBar
+	// Com promptBox: viewport + 5 promptBox + 1 statusline + 1 bottomBar
+	vpReserved := 2
+	if m.showPromptBox() {
+		vpReserved = 7
+	}
+	vpHeight := max(3, m.height-vpReserved)
 	m.viewport.Width = m.width
 	m.viewport.Height = vpHeight
 
@@ -494,11 +526,14 @@ func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.mode = ModeInsert
 		m.errMsg = ""
+		m.relayout()
 		m.promptIn.Focus()
 		return m, textarea.Blink
 	case ":":
 		m.mode = ModeCommand
 		m.errMsg = ""
+		m.shellHistCache, _ = shell.LoadHistory(m.shellHistPath)
+		m.resetShellHistoryNav()
 		m.cmdIn.Prompt = ":"
 		m.cmdIn.SetValue("")
 		m.cmdIn.Focus()
@@ -534,6 +569,10 @@ func (m *AppModel) updateInsert(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "esc" {
 		m.mode = ModeNormal
 		m.promptIn.Blur()
+		if strings.TrimSpace(m.promptIn.Value()) != "" {
+			m.promptRevealed = true
+		}
+		m.relayout()
 		return m, nil
 	}
 
@@ -545,6 +584,8 @@ func (m *AppModel) updateInsert(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.promptIn.Reset()
 		m.mode = ModeNormal
 		m.promptIn.Blur()
+		m.promptRevealed = true
+		m.relayout()
 		return m.startAgentPrompt(m.activeAgentName(), text, "")
 	}
 
@@ -576,17 +617,81 @@ func (m *AppModel) updateCommand(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = ModeNormal
 		m.cmdIn.Blur()
 		m.cmdIn.SetValue("")
+		m.resetShellHistoryNav()
 		return m, nil
 	case "enter":
 		raw := m.cmdIn.Value()
 		m.mode = ModeNormal
 		m.cmdIn.Blur()
 		m.cmdIn.SetValue("")
+		m.resetShellHistoryNav()
 		return m.executeCommand(raw)
+	case "up", "ctrl+p":
+		if strings.HasPrefix(strings.TrimLeft(m.cmdIn.Value(), " \t"), "!") {
+			m.navigateShellHistory(-1)
+			return m, nil
+		}
+	case "down", "ctrl+n":
+		if m.shellHistIdx >= 0 || strings.HasPrefix(strings.TrimLeft(m.cmdIn.Value(), " \t"), "!") {
+			m.navigateShellHistory(1)
+			return m, nil
+		}
 	}
+	prev := m.cmdIn.Value()
 	var cmd tea.Cmd
 	m.cmdIn, cmd = m.cmdIn.Update(msg)
+	if m.cmdIn.Value() != prev {
+		m.resetShellHistoryNav()
+	}
 	return m, cmd
+}
+
+func (m *AppModel) resetShellHistoryNav() {
+	m.shellHistIdx = -1
+	m.shellHistDraft = ""
+	m.shellHistMatches = nil
+}
+
+func (m *AppModel) navigateShellHistory(delta int) {
+	if m.shellHistIdx == -1 {
+		if delta >= 0 {
+			return
+		}
+		if len(m.shellHistCache) == 0 {
+			m.shellHistCache, _ = shell.LoadHistory(m.shellHistPath)
+		}
+		m.shellHistDraft = m.cmdIn.Value()
+		prefix := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(m.shellHistDraft), "!"))
+		var matches []string
+		for _, entry := range m.shellHistCache {
+			if prefix == "" || strings.HasPrefix(entry, prefix) {
+				matches = append(matches, entry)
+			}
+		}
+		if len(matches) == 0 {
+			return
+		}
+		m.shellHistMatches = matches
+		m.shellHistIdx = len(matches) - 1
+		m.cmdIn.SetValue("! " + matches[m.shellHistIdx])
+		m.cmdIn.CursorEnd()
+		return
+	}
+
+	next := m.shellHistIdx + delta
+	if next < 0 {
+		next = 0
+	}
+	if next >= len(m.shellHistMatches) {
+		draft := m.shellHistDraft
+		m.resetShellHistoryNav()
+		m.cmdIn.SetValue(draft)
+		m.cmdIn.CursorEnd()
+		return
+	}
+	m.shellHistIdx = next
+	m.cmdIn.SetValue("! " + m.shellHistMatches[m.shellHistIdx])
+	m.cmdIn.CursorEnd()
 }
 
 func (m *AppModel) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -741,6 +846,9 @@ func (m *AppModel) startShellCommand(command string) (tea.Model, tea.Cmd) {
 		m.shellCancel()
 		m.shellCancel = nil
 	}
+
+	_ = shell.AppendHistory(m.shellHistPath, command)
+	m.shellHistCache, _ = shell.LoadHistory(m.shellHistPath)
 
 	dir := m.session.Meta.WorkDir
 	if dir == "" {
@@ -1049,6 +1157,8 @@ func (m *AppModel) startAgentPrompt(agentName, prompt, specFile string) (tea.Mod
 	if specFile != "" {
 		displayPrompt = fmt.Sprintf("[dispatch -> %s | spec: %s]\n\n%s", agentName, shortenHome(specFile), prompt)
 	}
+	m.promptRevealed = true
+	m.relayout()
 	if err := m.sessions.AppendMessage(m.session, session.Message{
 		Role:    session.RoleUser,
 		Agent:   agentName,
@@ -1270,6 +1380,8 @@ func (m *AppModel) handleReset() (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.session = fresh
+		m.promptRevealed = false
+		m.relayout()
 		notice := fmt.Sprintf("Sessão `%s` rotacionada para `%s` (contexto limpo para `%s`).", oldID, fresh.Meta.ID, agentName)
 		if archived != "" {
 			notice += fmt.Sprintf(" Histórico anterior arquivado em `%s`.", shortenHome(archived))
@@ -1324,9 +1436,11 @@ func (m *AppModel) handleSessionCommand(cmd Command) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.session = s
+		m.promptRevealed = false
 		m.viewDocPath = ""
 		m.historyWidth = 0
 		m.autoScroll = true
+		m.relayout()
 		m.refreshMainView(true)
 		if s.Meta.HasTitle() {
 			m.statusMsg = fmt.Sprintf("Nova sessão criada: %q (%s)", s.Meta.DisplayTitle(), s.Meta.ID)
@@ -1360,6 +1474,7 @@ func (m *AppModel) loadSessionByID(id string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.session = s
+	m.promptRevealed = len(s.Messages) > 0
 	if s.Meta.WorkDir != "" {
 		if info, err := os.Stat(s.Meta.WorkDir); err == nil && info.IsDir() {
 			_ = os.Chdir(s.Meta.WorkDir)
@@ -1370,6 +1485,7 @@ func (m *AppModel) loadSessionByID(id string) (tea.Model, tea.Cmd) {
 	m.viewDocPath = ""
 	m.historyWidth = 0
 	m.autoScroll = true
+	m.relayout()
 	m.refreshMainView(false)
 	if s.Meta.HasTitle() {
 		m.statusMsg = fmt.Sprintf("Sessão %q (%s) carregada (%d mensagens).", s.Meta.DisplayTitle(), s.Meta.ID, len(s.Messages))
@@ -1530,6 +1646,10 @@ func (m *AppModel) View() string {
 		pickerView := m.picker.View(m.width, max(8, m.height-2), m.styles)
 		centered := lipgloss.Place(m.width, max(3, m.height-2), lipgloss.Center, lipgloss.Center, pickerView)
 		return lipgloss.JoinVertical(lipgloss.Left, centered, statusLine, bottomBar)
+	}
+
+	if !m.showPromptBox() {
+		return lipgloss.JoinVertical(lipgloss.Left, m.viewport.View(), statusLine, bottomBar)
 	}
 
 	promptStyle := m.styles.PromptBox
