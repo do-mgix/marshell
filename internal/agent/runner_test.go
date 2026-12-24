@@ -19,6 +19,7 @@ func TestExpandArgsAllPlaceholdersAndInjectionSafe(t *testing.T) {
 		WorkDir:     "/tmp/work-y",
 		ContextFile: "/tmp/ctx.md",
 		SpecFile:    "/tmp/research-x/spec.md",
+		SessionID:   "20261224-175000-abc123",
 	}
 	args := ExpandArgs(
 		[]string{
@@ -28,9 +29,12 @@ func TestExpandArgsAllPlaceholdersAndInjectionSafe(t *testing.T) {
 			"--work", "{{work_dir}}",
 			"--ctx={{context_file}}",
 			"--spec", "{{spec_file}}",
+			"--conversation={{session_id}}",
+			"--model={{model}}",
 		},
 		req,
 		"/tmp/work-y",
+		"gemini-4-neon-high",
 	)
 
 	want := []string{
@@ -40,11 +44,54 @@ func TestExpandArgsAllPlaceholdersAndInjectionSafe(t *testing.T) {
 		"--work", "/tmp/work-y",
 		"--ctx=/tmp/ctx.md",
 		"--spec", "/tmp/research-x/spec.md",
+		"--conversation=20261224-175000-abc123",
+		"--model=gemini-4-neon-high",
 	}
 	for i := range want {
 		if args[i] != want[i] {
 			t.Fatalf("arg[%d] = %q, want %q", i, args[i], want[i])
 		}
+	}
+}
+
+func TestCLIRunnerAutoInjectsModelFlagWhenConfigured(t *testing.T) {
+	tmp := t.TempDir()
+	runner := NewCLIRunner(config.AgentConfig{
+		Name:    "research",
+		Role:    config.RoleResearch,
+		Mode:    config.ModeStream,
+		Command: "agy",
+		Model:   "gemini-4-neon-high",
+		Args:    []string{"-p", "{{prompt}}"},
+	})
+	cmd, err := runner.BuildInteractiveCmd(RunRequest{
+		Prompt:      "analise X",
+		ResearchDir: tmp,
+		SessionID:   "sess-42",
+	})
+	if err != nil {
+		t.Fatalf("BuildInteractiveCmd error: %v", err)
+	}
+	// cmd.Args[0] é o binário; os argumentos seguintes devem conter --model <model> -p <prompt>
+	wantArgs := []string{"agy", "--model", "gemini-4-neon-high", "-p", "analise X"}
+	if len(cmd.Args) != len(wantArgs) {
+		t.Fatalf("cmd.Args = %+v, want %+v", cmd.Args, wantArgs)
+	}
+	for i := range wantArgs {
+		if cmd.Args[i] != wantArgs[i] {
+			t.Fatalf("cmd.Args[%d] = %q, want %q", i, cmd.Args[i], wantArgs[i])
+		}
+	}
+
+	foundSessionEnv := false
+	for _, env := range cmd.Env {
+		if env == "MARSHELL_SESSION_ID=sess-42" {
+			foundSessionEnv = true
+			break
+		}
+	}
+	if !foundSessionEnv {
+		t.Fatal("expected MARSHELL_SESSION_ID=sess-42 in cmd.Env")
 	}
 }
 
@@ -59,14 +106,15 @@ func TestCLIRunnerSelectsCorrectCmdDirByRole(t *testing.T) {
 		Prompt:      "hello",
 		ResearchDir: dirX,
 		WorkDir:     dirY,
+		SessionID:   "sess-1",
 	}
 
 	researchRunner := NewCLIRunner(config.AgentConfig{
 		Name:    "research",
 		Role:    config.RoleResearch,
-		Mode:    config.ModeInteractive,
-		Command: "pwd",
-		Args:    []string{"{{dir}}"},
+		Mode:    config.ModeStream,
+		Command: "agy",
+		Args:    []string{"-p", "{{dir}}", "--conversation={{session_id}}"},
 	})
 	cmdX, err := researchRunner.BuildInteractiveCmd(req)
 	if err != nil {
@@ -75,16 +123,16 @@ func TestCLIRunnerSelectsCorrectCmdDirByRole(t *testing.T) {
 	if cmdX.Dir != dirX {
 		t.Fatalf("research cmd.Dir = %q, want %q", cmdX.Dir, dirX)
 	}
-	if len(cmdX.Args) < 2 || cmdX.Args[1] != dirX {
-		t.Fatalf("research {{dir}} arg = %+v, want %q", cmdX.Args, dirX)
+	if len(cmdX.Args) < 4 || cmdX.Args[2] != dirX || cmdX.Args[3] != "--conversation=sess-1" {
+		t.Fatalf("unexpected research args = %+v", cmdX.Args)
 	}
 
 	codeRunner := NewCLIRunner(config.AgentConfig{
-		Name:    "claude",
+		Name:    "agy-code",
 		Role:    config.RoleCode,
 		Mode:    config.ModeInteractive,
-		Command: "pwd",
-		Args:    []string{"{{dir}}"},
+		Command: "agy",
+		Args:    []string{"-i", "{{dir}}"},
 	})
 	cmdY, err := codeRunner.BuildInteractiveCmd(req)
 	if err != nil {
@@ -93,7 +141,7 @@ func TestCLIRunnerSelectsCorrectCmdDirByRole(t *testing.T) {
 	if cmdY.Dir != dirY {
 		t.Fatalf("code cmd.Dir = %q, want %q", cmdY.Dir, dirY)
 	}
-	if len(cmdY.Args) < 2 || cmdY.Args[1] != dirY {
+	if len(cmdY.Args) < 3 || cmdY.Args[2] != dirY {
 		t.Fatalf("code {{dir}} arg = %+v, want %q", cmdY.Args, dirY)
 	}
 }
@@ -108,13 +156,14 @@ func TestCLIRunnerRunStreamAndGracefulCancel(t *testing.T) {
 		Role:    config.RoleCode,
 		Mode:    config.ModeStream,
 		Command: "sh",
-		Args:    []string{"-c", `printf "cwd=%s\n" "$(pwd)"; printf "prompt=%s\n" "$1"; printf "errline\n" >&2`, "_", "{{prompt}}"},
+		Args:    []string{"-c", `printf "cwd=%s\nsid=%s\nprompt=%s\n" "$(pwd)" "$2" "$1"; printf "errline\n" >&2`, "_", "{{prompt}}", "{{session_id}}"},
 	})
 
 	ch, err := runner.RunStream(context.Background(), RunRequest{
 		Prompt:      "teste $(echo nao-executa)",
 		ResearchDir: filepath.Join(tmp, "dirX"),
 		WorkDir:     dirY,
+		SessionID:   "sess-stream-99",
 	})
 	if err != nil {
 		t.Fatalf("RunStream error: %v", err)
@@ -139,6 +188,9 @@ func TestCLIRunnerRunStreamAndGracefulCancel(t *testing.T) {
 	out := buf.String()
 	if !strings.Contains(out, "cwd="+dirY) {
 		t.Fatalf("expected cwd=%s in output, got %q", dirY, out)
+	}
+	if !strings.Contains(out, "sid=sess-stream-99") {
+		t.Fatalf("expected sid=sess-stream-99 in output, got %q", out)
 	}
 	if !strings.Contains(out, "prompt=teste $(echo nao-executa)") {
 		t.Fatalf("expected literal prompt without shell expansion, got %q", out)

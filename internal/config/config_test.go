@@ -28,19 +28,46 @@ func TestLoadAndDefaults(t *testing.T) {
 	if strings.HasPrefix(cfg.ResearchDir, "~") {
 		t.Fatalf("expected expanded research_dir, got %q", cfg.ResearchDir)
 	}
-	if len(cfg.Agents) < 5 {
-		t.Fatalf("expected at least 5 agents, got %d", len(cfg.Agents))
+	if len(cfg.Agents) != 2 {
+		t.Fatalf("expected 2 default agy agents, got %d", len(cfg.Agents))
 	}
-	if a, ok := cfg.FindAgent("claude"); !ok || a.Role != RoleCode || a.Mode != ModeStream {
-		t.Fatalf("expected claude agent with role=code mode=stream, got %+v (ok=%v)", a, ok)
+
+	res, ok := cfg.FindAgent("research")
+	if !ok || res.Command != "agy" || res.Role != RoleResearch || res.Mode != ModeStream {
+		t.Fatalf("unexpected research agent: %+v (ok=%v)", res, ok)
 	}
-	if a, ok := cfg.FindAgent("agy"); !ok || a.Role != RoleCode || a.Mode != ModeInteractive {
-		t.Fatalf("expected agy agent with role=code mode=interactive, got %+v (ok=%v)", a, ok)
+
+	code, ok := cfg.FindAgent("agy-code")
+	if !ok || code.Command != "agy" || code.Role != RoleCode || code.Mode != ModeInteractive {
+		t.Fatalf("unexpected agy-code agent: %+v (ok=%v)", code, ok)
 	}
 }
 
-func TestLoadValidationErrors(t *testing.T) {
+func TestLoadOptionalModelAndValidation(t *testing.T) {
 	tmp := t.TempDir()
+
+	t.Run("parses optional model field", func(t *testing.T) {
+		p := filepath.Join(tmp, "model.toml")
+		content := `
+[[agents]]
+name = "research"
+role = "research"
+mode = "stream"
+command = "agy"
+model = "gemini-4-neon-high"
+args = ["-p", "{{prompt}}"]
+`
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write model config: %v", err)
+		}
+		cfg, err := Load(p)
+		if err != nil {
+			t.Fatalf("Load failed: %v", err)
+		}
+		if cfg.Agents[0].Model != "gemini-4-neon-high" {
+			t.Fatalf("expected model=gemini-4-neon-high, got %q", cfg.Agents[0].Model)
+		}
+	})
 
 	t.Run("invalid submit_key", func(t *testing.T) {
 		badPath := filepath.Join(tmp, "bad_submit.toml")
@@ -49,7 +76,7 @@ submit_key = "invalid"
 [[agents]]
 name = "a"
 role = "code"
-command = "echo"
+command = "agy"
 `
 		if err := os.WriteFile(badPath, []byte(content), 0o644); err != nil {
 			t.Fatalf("write bad config: %v", err)
@@ -66,7 +93,7 @@ command = "echo"
 name = "a"
 role = "code"
 mode = "teleport"
-command = "echo"
+command = "agy"
 `
 		if err := os.WriteFile(badPath, []byte(content), 0o644); err != nil {
 			t.Fatalf("write bad mode config: %v", err)
@@ -82,7 +109,7 @@ command = "echo"
 [[agents]]
 name = "a"
 role = "research"
-command = "echo"
+command = "agy"
 `
 		if err := os.WriteFile(okPath, []byte(content), 0o644); err != nil {
 			t.Fatalf("write default mode config: %v", err)
@@ -113,5 +140,38 @@ func TestEnsureDefaultConfigFile(t *testing.T) {
 	}
 	if createdAgain {
 		t.Fatal("expected created=false on second call")
+	}
+}
+
+func TestEnsureResearchInstructionsCreatesOnceAndPreservesCustom(t *testing.T) {
+	tmp := t.TempDir()
+	dirX := filepath.Join(tmp, "pesquisa")
+
+	created, path, err := EnsureResearchInstructions(dirX)
+	if err != nil {
+		t.Fatalf("EnsureResearchInstructions error: %v", err)
+	}
+	if !created || filepath.Base(path) != "GEMINI.md" {
+		t.Fatalf("expected created GEMINI.md, got created=%v path=%q", created, path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(data), "Agente de Pesquisa") {
+		t.Fatalf("unexpected GEMINI.md content: %q (err=%v)", string(data), err)
+	}
+
+	// Customiza o arquivo e garante que não será sobrescrito.
+	if err := os.WriteFile(path, []byte("# Custom Research Rules"), 0o644); err != nil {
+		t.Fatalf("write custom GEMINI.md: %v", err)
+	}
+	createdAgain, _, err := EnsureResearchInstructions(dirX)
+	if err != nil {
+		t.Fatalf("second EnsureResearchInstructions error: %v", err)
+	}
+	if createdAgain {
+		t.Fatal("expected created=false when GEMINI.md already exists")
+	}
+	after, _ := os.ReadFile(path)
+	if string(after) != "# Custom Research Rules" {
+		t.Fatalf("expected custom GEMINI.md preserved, got %q", string(after))
 	}
 }

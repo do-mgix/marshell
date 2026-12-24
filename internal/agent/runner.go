@@ -54,6 +54,7 @@ type RunRequest struct {
 	WorkDir     string // Dir Y
 	ContextFile string
 	SpecFile    string
+	SessionID   string
 }
 
 // AgentRunner abstrai qualquer subagente (CLI em streaming ou interativo com TTY).
@@ -117,8 +118,8 @@ func (r *CLIRunner) ResolveDir(req RunRequest) string {
 }
 
 // ExpandArgs substitui de forma segura os placeholders:
-// {{prompt}}, {{dir}}, {{research_dir}}, {{work_dir}}, {{context_file}}, {{spec_file}}.
-func ExpandArgs(templates []string, req RunRequest, effectiveDir string) []string {
+// {{prompt}}, {{dir}}, {{research_dir}}, {{work_dir}}, {{context_file}}, {{spec_file}}, {{session_id}} e {{model}}.
+func ExpandArgs(templates []string, req RunRequest, effectiveDir, model string) []string {
 	if effectiveDir == "" {
 		effectiveDir = req.Dir
 	}
@@ -129,12 +130,34 @@ func ExpandArgs(templates []string, req RunRequest, effectiveDir string) []strin
 		"{{work_dir}}", req.WorkDir,
 		"{{context_file}}", req.ContextFile,
 		"{{spec_file}}", req.SpecFile,
+		"{{session_id}}", req.SessionID,
+		"{{model}}", model,
 	)
 	out := make([]string, len(templates))
 	for i, arg := range templates {
 		out[i] = replacer.Replace(arg)
 	}
 	return out
+}
+
+func templatesMentionModel(templates []string) bool {
+	for _, arg := range templates {
+		if arg == "--model" || strings.HasPrefix(arg, "--model=") || strings.Contains(arg, "{{model}}") {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *CLIRunner) buildArgs(req RunRequest, effectiveDir string) []string {
+	expanded := ExpandArgs(r.cfg.Args, req, effectiveDir, r.cfg.Model)
+	if r.cfg.Model != "" && !templatesMentionModel(r.cfg.Args) {
+		withModel := make([]string, 0, len(expanded)+2)
+		withModel = append(withModel, "--model", r.cfg.Model)
+		withModel = append(withModel, expanded...)
+		return withModel
+	}
+	return expanded
 }
 
 func (r *CLIRunner) prepareCmd(ctx context.Context, req RunRequest) (*exec.Cmd, string, error) {
@@ -159,7 +182,7 @@ func (r *CLIRunner) prepareCmd(ctx context.Context, req RunRequest) (*exec.Cmd, 
 		}
 	}
 
-	args := ExpandArgs(r.cfg.Args, req, effectiveDir)
+	args := r.buildArgs(req, effectiveDir)
 	var cmd *exec.Cmd
 	if ctx != nil {
 		cmd = exec.CommandContext(ctx, r.cfg.Command, args...)
@@ -177,9 +200,13 @@ func (r *CLIRunner) prepareCmd(ctx context.Context, req RunRequest) (*exec.Cmd, 
 		"MARSHELL_RESEARCH_DIR="+req.ResearchDir,
 		"MARSHELL_WORK_DIR="+req.WorkDir,
 		"MARSHELL_CONTEXT_FILE="+req.ContextFile,
+		"MARSHELL_SESSION_ID="+req.SessionID,
 	)
 	if req.SpecFile != "" {
 		cmd.Env = append(cmd.Env, "MARSHELL_SPEC_FILE="+req.SpecFile)
+	}
+	if r.cfg.Model != "" {
+		cmd.Env = append(cmd.Env, "MARSHELL_MODEL="+r.cfg.Model)
 	}
 	return cmd, effectiveDir, nil
 }
@@ -196,8 +223,6 @@ func (r *CLIRunner) BuildInteractiveCmd(req RunRequest) (*exec.Cmd, error) {
 // RunStream executa o subagente em modo stream, isolado em seu próprio process group,
 // capturando stdout e stderr via canal StreamEvent.
 func (r *CLIRunner) RunStream(ctx context.Context, req RunRequest) (<-chan StreamEvent, error) {
-	// Construímos com exec.Command (sem kill abrupto do CommandContext) para gerenciar
-	// SIGTERM -> timeout -> SIGKILL no process group inteiro (-pid).
 	cmd, _, err := r.prepareCmd(nil, req)
 	if err != nil {
 		return nil, err

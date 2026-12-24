@@ -274,10 +274,61 @@ func validateSafeResetTarget(targetPath string) (string, error) {
 	if clean == string(os.PathSeparator) {
 		return "", errors.New("recusado: context_path não pode apontar para a raiz /")
 	}
-	if home, err := os.UserHomeDir(); err == nil && filepath.Clean(home) == clean {
-		return "", errors.New("recusado: context_path não pode apontar diretamente para o diretório HOME")
+	if home, err := os.UserHomeDir(); err == nil {
+		cleanHome := filepath.Clean(home)
+		if cleanHome == clean {
+			return "", errors.New("recusado: context_path não pode apontar diretamente para o diretório HOME")
+		}
+		for _, protected := range []string{".gemini", ".config", ".local"} {
+			if clean == filepath.Join(cleanHome, protected) {
+				return "", fmt.Errorf("recusado: context_path não pode apagar pasta global %s", clean)
+			}
+		}
 	}
 	return clean, nil
+}
+
+// RotateSession arquiva o JSONL da sessão atual em sessions/archive/<id>.jsonl e cria
+// uma nova sessão com novo ID preservando research_dir, work_dir, active_agent e name.
+// Usado pelo :reset com agentes agy para reiniciar o contexto sem apagar pastas globais.
+func (m *Manager) RotateSession(current *Session) (archivedPath string, fresh *Session, err error) {
+	if current == nil {
+		return "", nil, errors.New("sessão nula")
+	}
+
+	oldPath := m.sessionPath(current.Meta.ID)
+	if info, statErr := os.Stat(oldPath); statErr == nil && !info.IsDir() {
+		archiveDir := filepath.Join(m.sessionsDir, "archive")
+		if err := os.MkdirAll(archiveDir, 0o755); err != nil {
+			return "", nil, fmt.Errorf("criar diretório de arquivo de sessões: %w", err)
+		}
+		archivedPath = filepath.Join(archiveDir, filepath.Base(oldPath))
+		data, readErr := os.ReadFile(oldPath)
+		if readErr != nil {
+			return "", nil, fmt.Errorf("ler sessão para arquivar: %w", readErr)
+		}
+		if err := os.WriteFile(archivedPath, data, 0o644); err != nil {
+			return "", nil, fmt.Errorf("gravar sessão arquivada: %w", err)
+		}
+		if err := os.Remove(oldPath); err != nil {
+			return archivedPath, nil, fmt.Errorf("remover JSONL antigo após arquivar: %w", err)
+		}
+	}
+
+	fresh, err = m.NewNamed(current.Meta.Name, current.Meta.ResearchDir, current.Meta.WorkDir, current.Meta.ActiveAgent)
+	if err != nil {
+		return archivedPath, nil, err
+	}
+	// Garante ID distinto mesmo se executado dentro do mesmo segundo.
+	if fresh.Meta.ID == current.Meta.ID {
+		oldFreshPath := m.sessionPath(fresh.Meta.ID)
+		fresh.Meta.ID = fresh.Meta.ID + "-" + randomHex(2)
+		_ = os.Remove(oldFreshPath)
+		if err := m.appendRecord(fresh.Meta.ID, jsonlRecord{Type: "meta", Meta: &fresh.Meta}); err != nil {
+			return archivedPath, nil, err
+		}
+	}
+	return archivedPath, fresh, nil
 }
 
 // ResetContext limpa e arquiva localmente o arquivo ou diretório definido em context_path

@@ -50,7 +50,7 @@ func TestSessionManagerLifecycle(t *testing.T) {
 	}
 
 	time.Sleep(10 * time.Millisecond)
-	s2, err := mgr.New("/tmp/research", "/tmp/projectC", "gemini")
+	s2, err := mgr.New("/tmp/research", "/tmp/projectC", "agy-code")
 	if err != nil {
 		t.Fatalf("New s2 error: %v", err)
 	}
@@ -132,7 +132,7 @@ func TestResetContextFileDirectoryAndSafety(t *testing.T) {
 		t.Fatalf("sibling file outside context_path was affected: %q (err=%v)", string(keepBytes), err)
 	}
 
-	// 3. Segurança: recusa caminhos perigosos (/ e $HOME).
+	// 3. Segurança: recusa caminhos perigosos (/, $HOME e ~/.gemini).
 	if _, _, err := mgr.ResetContext(s, "claude", "/"); err == nil {
 		t.Fatal("expected error refusing root path /")
 	}
@@ -140,6 +140,45 @@ func TestResetContextFileDirectoryAndSafety(t *testing.T) {
 		if _, _, err := mgr.ResetContext(s, "claude", home); err == nil {
 			t.Fatal("expected error refusing HOME directory")
 		}
+		if _, _, err := mgr.ResetContext(s, "research", filepath.Join(home, ".gemini")); err == nil {
+			t.Fatal("expected error refusing ~/.gemini global directory")
+		}
+	}
+}
+
+func TestRotateSessionArchivesPreviousAndGeneratesNewID(t *testing.T) {
+	tmp := t.TempDir()
+	mgr, err := NewManager(filepath.Join(tmp, "sessions"))
+	if err != nil {
+		t.Fatalf("NewManager error: %v", err)
+	}
+
+	s1, err := mgr.NewNamed("pesquisa-auth", "/tmp/research", "/tmp/proj", "research")
+	if err != nil {
+		t.Fatalf("NewNamed error: %v", err)
+	}
+	if err := mgr.AppendMessage(s1, Message{Role: RoleUser, Agent: "research", Dir: "/tmp/research", Content: "pergunta 1"}); err != nil {
+		t.Fatalf("AppendMessage error: %v", err)
+	}
+
+	archived, s2, err := mgr.RotateSession(s1)
+	if err != nil {
+		t.Fatalf("RotateSession error: %v", err)
+	}
+	if archived == "" {
+		t.Fatal("expected archived JSONL path, got empty")
+	}
+	if _, err := os.Stat(archived); err != nil {
+		t.Fatalf("archived JSONL missing at %s: %v", archived, err)
+	}
+	if s2.Meta.ID == s1.Meta.ID {
+		t.Fatalf("expected rotated session ID to differ from %s", s1.Meta.ID)
+	}
+	if s2.Meta.ResearchDir != "/tmp/research" || s2.Meta.WorkDir != "/tmp/proj" || s2.Meta.ActiveAgent != "research" || s2.Meta.Name != "pesquisa-auth" {
+		t.Fatalf("expected metadata preserved on rotation, got %+v", s2.Meta)
+	}
+	if len(s2.Messages) != 0 {
+		t.Fatalf("expected fresh empty messages after rotation, got %d", len(s2.Messages))
 	}
 }
 

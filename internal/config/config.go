@@ -34,46 +34,33 @@ favorite_dirs = [
 name = "research"
 role = "research"
 mode = "stream"
-description = "Agente de pesquisa e planejamento em Markdown (Dir X)"
-command = "gemini"
-args = ["-p", "{{prompt}}"]
-context_path = "~/.local/share/marshell/contexts/research.md"
-
-[[agents]]
-name = "claude"
-role = "code"
-mode = "stream"
-description = "Subagente de código via Claude CLI em streaming (Dir Y)"
-command = "claude"
-args = ["-p", "{{prompt}}"]
-context_path = "~/.local/share/marshell/contexts/claude.md"
-
-[[agents]]
-name = "claude-tty"
-role = "code"
-mode = "interactive"
-description = "Claude CLI interativo com TTY dedicado (Dir Y)"
-command = "claude"
-args = ["{{prompt}}"]
-context_path = "~/.local/share/marshell/contexts/claude.md"
-
-[[agents]]
-name = "gemini"
-role = "code"
-mode = "stream"
-description = "Subagente de código via Gemini CLI (Dir Y)"
-command = "gemini"
-args = ["-p", "{{prompt}}"]
-context_path = "~/.local/share/marshell/contexts/gemini.md"
-
-[[agents]]
-name = "agy"
-role = "code"
-mode = "interactive"
-description = "Subagente Antigravity CLI com TTY dedicado (Dir Y)"
+description = "Agente de pesquisa e planejamento em Markdown via agy (Dir X)"
 command = "agy"
-args = ["{{prompt}}"]
-context_path = "~/.local/share/marshell/contexts/agy.md"
+# model = "gemini-4-neon-high"
+args = ["-p", "{{prompt}}"]
+
+[[agents]]
+name = "agy-code"
+role = "code"
+mode = "interactive"
+description = "Agente de código interativo via agy com TTY dedicado (Dir Y)"
+command = "agy"
+# model = "gemini-4-neon-high"
+args = ["-i", "{{prompt}}"]
+`
+
+// DefaultResearchInstructionsMD é o GEMINI.md mínimo criado no research_dir (Dir X)
+// caso ainda não exista, restringindo o agy ao papel de Agente de Pesquisa.
+const DefaultResearchInstructionsMD = `# Modo Pesquisa (marshell — Dir X)
+
+Você está atuando exclusivamente como **Agente de Pesquisa** dentro do ` + "`research_dir`" + ` (Dir X) do ` + "`marshell`" + `.
+
+## Regras obrigatórias
+1. Foque em pesquisa (incluindo pesquisa web quando necessário), síntese técnica, decisões de arquitetura e criação/edição de arquivos ` + "`.md`" + ` (planos, specs, RFCs e notas) **dentro deste diretório**.
+2. **Nunca edite código de projetos** fora deste diretório (` + "`research_dir`" + `). A implementação será despachada separadamente pelo usuário via ` + "`:dispatch`" + ` para um agente de código no ` + "`work_dir`" + ` (Dir Y).
+3. Ao produzir planos ou especificações acionáveis, salve em arquivos ` + "`.md`" + ` claros e autocontidos neste diretório.
+4. Se identificar que a próxima etapa deve ocorrer em outro diretório de projeto, **não tente mudar o diretório por conta própria**; emita em uma linha isolada:
+   ` + "`MARSHELL_SUGGEST_DIR: /caminho/do/projeto`" + `
 `
 
 type AgentConfig struct {
@@ -81,6 +68,7 @@ type AgentConfig struct {
 	Role        string   `toml:"role"`
 	Mode        string   `toml:"mode"`
 	Type        string   `toml:"type"`
+	Model       string   `toml:"model"`
 	Description string   `toml:"description"`
 	Command     string   `toml:"command"`
 	Args        []string `toml:"args"`
@@ -157,6 +145,28 @@ func EnsureDefaultConfigFile(path string) (bool, error) {
 		return false, fmt.Errorf("gravar configuração padrão: %w", err)
 	}
 	return true, nil
+}
+
+// EnsureResearchInstructions garante a existência de um GEMINI.md mínimo no research_dir
+// sem sobrescrever um arquivo já existente.
+func EnsureResearchInstructions(researchDir string) (created bool, path string, err error) {
+	researchDir = ExpandPath(researchDir)
+	if researchDir == "" {
+		return false, "", errors.New("research_dir vazio")
+	}
+	if err := os.MkdirAll(researchDir, 0o755); err != nil {
+		return false, "", fmt.Errorf("criar research_dir %s: %w", researchDir, err)
+	}
+	path = filepath.Join(researchDir, "GEMINI.md")
+	if _, statErr := os.Stat(path); statErr == nil {
+		return false, path, nil
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return false, path, statErr
+	}
+	if err := os.WriteFile(path, []byte(DefaultResearchInstructionsMD), 0o644); err != nil {
+		return false, path, fmt.Errorf("gravar %s: %w", path, err)
+	}
+	return true, path, nil
 }
 
 // Load carrega o arquivo TOML em path (ou no caminho padrão, criando-o se não existir).
@@ -271,6 +281,8 @@ func (c *Config) normalizeAndValidate() error {
 		if a.Type != "cli" {
 			return fmt.Errorf("agente %q possui type não suportado %q (use cli)", a.Name, a.Type)
 		}
+
+		a.Model = strings.TrimSpace(a.Model)
 
 		a.Command = strings.TrimSpace(a.Command)
 		if a.Command == "" {

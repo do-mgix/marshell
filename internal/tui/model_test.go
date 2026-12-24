@@ -189,6 +189,24 @@ func TestResetCommandLocallyWithoutLLM(t *testing.T) {
 	}
 }
 
+func TestResetWithAgyRotatesSessionAndArchivesJSONL(t *testing.T) {
+	m, _, _ := newTestAppModel(t)
+	m.executeCommand(":agent agy")
+	oldID := m.session.Meta.ID
+
+	m.executeCommand(":reset")
+	if m.errMsg != "" {
+		t.Fatalf("unexpected error on :reset with agy: %s", m.errMsg)
+	}
+	if m.session.Meta.ID == oldID {
+		t.Fatalf("expected new rotated session ID, still got %s", oldID)
+	}
+	archived := filepath.Join(m.cfg.SessionsDir, "archive", oldID+".jsonl")
+	if _, err := os.Stat(archived); err != nil {
+		t.Fatalf("expected archived JSONL at %s: %v", archived, err)
+	}
+}
+
 func TestSearchLinesStripsANSI(t *testing.T) {
 	content := "linha 0\n\x1b[32mResultado\x1b[0m importante\nlinha 2\nresultado final"
 	matches := FindMatchingLines(content, "resultado")

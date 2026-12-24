@@ -64,9 +64,9 @@ func TestParseCommandValid(t *testing.T) {
 			},
 		},
 		{
-			input: `:dispatch gemini "specs/plano v1.md"`,
+			input: `:dispatch agy-code "specs/plano v1.md"`,
 			check: func(t *testing.T, cmd Command) {
-				if cmd.Kind != CmdDispatch || cmd.AgentName != "gemini" || cmd.FilePath != "specs/plano v1.md" {
+				if cmd.Kind != CmdDispatch || cmd.AgentName != "agy-code" || cmd.FilePath != "specs/plano v1.md" {
 					t.Fatalf("unexpected dispatch cmd with file: %+v", cmd)
 				}
 			},

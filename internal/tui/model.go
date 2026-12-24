@@ -164,6 +164,9 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 		return nil, err
 	}
 
+	// Garante um GEMINI.md mínimo no research_dir (Dir X) sem sobrescrever se já existir.
+	_, _, _ = config.EnsureResearchInstructions(cfg.ResearchDir)
+
 	activeAgent := cfg.DefaultAgent
 	if activeAgent == "" && len(cfg.Agents) > 0 {
 		activeAgent = cfg.Agents[0].Name
@@ -821,7 +824,8 @@ func (m *AppModel) openAgentPicker() tea.Cmd {
 }
 
 func (m *AppModel) openMarkdownPicker(kind OverlayKind, title string) tea.Cmd {
-	files := collectMarkdownFiles(m.session.Meta.ResearchDir)
+	skipInstructions := kind == OverlayDispatchPicker
+	files := collectMarkdownFiles(m.session.Meta.ResearchDir, skipInstructions)
 	items := make([]PickerItem, 0, len(files))
 	for _, f := range files {
 		rel, err := filepath.Rel(m.session.Meta.ResearchDir, f)
@@ -1018,6 +1022,7 @@ func (m *AppModel) startAgentPrompt(agentName, prompt, specFile string) (tea.Mod
 		WorkDir:     m.session.Meta.WorkDir,
 		ContextFile: ctxFile,
 		SpecFile:    specFile,
+		SessionID:   m.session.Meta.ID,
 	}
 
 	// Modo interativo: pausa a TUI e entrega TTY limpo via tea.ExecProcess.
@@ -1197,10 +1202,50 @@ func (m *AppModel) handleAgentChunk(msg agentChunkMsg) (tea.Model, tea.Cmd) {
 	return m, waitAgentChunk(m.agentRunID, m.agentCh)
 }
 
+func isAgyAgent(ac *config.AgentConfig) bool {
+	if ac == nil {
+		return false
+	}
+	if filepath.Base(strings.TrimSpace(ac.Command)) == "agy" {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(ac.Name), "agy")
+}
+
 func (m *AppModel) handleReset() (tea.Model, tea.Cmd) {
 	agentName := m.activeAgentName()
+	ac := m.currentAgentConfig()
+
+	// Para agentes agy (ou sem context_path próprio), rotaciona o session_id e arquiva
+	// o JSONL anterior em vez de tocar em pastas globais como ~/.gemini.
+	if isAgyAgent(ac) {
+		oldID := m.session.Meta.ID
+		archived, fresh, err := m.sessions.RotateSession(m.session)
+		if err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		m.session = fresh
+		notice := fmt.Sprintf("Sessão `%s` rotacionada para `%s` (contexto limpo para `%s`).", oldID, fresh.Meta.ID, agentName)
+		if archived != "" {
+			notice += fmt.Sprintf(" Histórico anterior arquivado em `%s`.", shortenHome(archived))
+		}
+		_ = m.sessions.AppendMessage(m.session, session.Message{
+			Role:    session.RoleSystem,
+			Agent:   agentName,
+			Dir:     m.activeDir(),
+			Content: notice,
+		})
+		m.historyWidth = 0
+		m.viewDocPath = ""
+		m.autoScroll = true
+		m.refreshMainView(true)
+		m.statusMsg = fmt.Sprintf("Reset (%s): nova sessão %s (JSONL anterior arquivado).", agentName, fresh.Meta.ID)
+		return m, nil
+	}
+
 	configured := ""
-	if ac := m.currentAgentConfig(); ac != nil {
+	if ac != nil {
 		configured = ac.ContextPath
 	}
 	archived, target, err := m.sessions.ResetContext(m.session, agentName, configured)
@@ -1526,7 +1571,7 @@ func shortenHome(p string) string {
 	return p
 }
 
-func collectMarkdownFiles(root string) []string {
+func collectMarkdownFiles(root string, skipInstructionFiles bool) []string {
 	if root == "" {
 		return nil
 	}
@@ -1540,6 +1585,9 @@ func collectMarkdownFiles(root string) []string {
 			if path != root && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "archive") {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if skipInstructionFiles && strings.EqualFold(d.Name(), "GEMINI.md") {
 			return nil
 		}
 		if strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
