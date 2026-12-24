@@ -5,7 +5,9 @@ import "github.com/charmbracelet/lipgloss"
 type Styles struct {
 	StatusBar      lipgloss.Style
 	ModeNormal     lipgloss.Style
+	ModeNormalCmd  lipgloss.Style
 	ModeInsert     lipgloss.Style
+	ModeInsertCmd  lipgloss.Style
 	ModeCommand    lipgloss.Style
 	ModeSearch     lipgloss.Style
 	ModeConfirm    lipgloss.Style
@@ -18,6 +20,7 @@ type Styles struct {
 	StreamingBadge lipgloss.Style
 	PromptBox      lipgloss.Style
 	PromptBoxFocus lipgloss.Style
+	PromptBoxCmd   lipgloss.Style
 	CommandBar     lipgloss.Style
 	StatusInfo     lipgloss.Style
 	StatusError    lipgloss.Style
@@ -40,9 +43,19 @@ func DefaultStyles() Styles {
 			Background(lipgloss.Color("62")).
 			Foreground(lipgloss.Color("230")).
 			Padding(0, 1),
+		ModeNormalCmd: lipgloss.NewStyle().
+			Bold(true).
+			Background(lipgloss.Color("31")).
+			Foreground(lipgloss.Color("255")).
+			Padding(0, 1),
 		ModeInsert: lipgloss.NewStyle().
 			Bold(true).
 			Background(lipgloss.Color("35")).
+			Foreground(lipgloss.Color("232")).
+			Padding(0, 1),
+		ModeInsertCmd: lipgloss.NewStyle().
+			Bold(true).
+			Background(lipgloss.Color("44")).
 			Foreground(lipgloss.Color("232")).
 			Padding(0, 1),
 		ModeCommand: lipgloss.NewStyle().
@@ -100,6 +113,10 @@ func DefaultStyles() Styles {
 		PromptBoxFocus: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(lipgloss.Color("35")).
+			Padding(0, 1),
+		PromptBoxCmd: lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(lipgloss.Color("44")).
 			Padding(0, 1),
 		CommandBar: lipgloss.NewStyle().
 			Foreground(lipgloss.Color("255")).

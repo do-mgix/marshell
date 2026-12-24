@@ -304,7 +304,7 @@ func TestAgentCommandSwitchAndPicker(t *testing.T) {
 func TestStatusLineFormatConsistent(t *testing.T) {
 	m, researchDir, workDir := newTestAppModel(t)
 	sl := m.renderStatusLine()
-	for _, want := range []string{"[NORMAL]", "research (research)", shortenHome(workDir), "Página "} {
+	for _, want := range []string{"[NORMAL - CMD]", "research (research)", shortenHome(workDir), "Página "} {
 		if !strings.Contains(sl, want) {
 			t.Fatalf("expected %q in statusline %q", want, sl)
 		}
@@ -313,10 +313,11 @@ func TestStatusLineFormatConsistent(t *testing.T) {
 		t.Fatalf("statusline should show only the real work_dir path, got %q", sl)
 	}
 
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'w'}, Alt: true})
 	m.executeCommand(":agent claude")
 	m.mode = ModeInsert
 	sl2 := m.renderStatusLine()
-	for _, want := range []string{"[INSERT]", "claude (code)", shortenHome(workDir), "Página "} {
+	for _, want := range []string{"[INSERT - AGENT]", "claude (code)", shortenHome(workDir), "Página "} {
 		if !strings.Contains(sl2, want) {
 			t.Fatalf("expected %q in statusline %q", want, sl2)
 		}
@@ -480,10 +481,10 @@ func TestPromptBoxHiddenUntilFirstInputAndSingleGreaterPrompt(t *testing.T) {
 		t.Fatalf("expected viewport height 28 without prompt box, got %d", m.currentTab().Viewport.Height)
 	}
 	initialView := m.View()
-	if strings.Contains(initialView, "Digite um prompt...") {
+	if strings.Contains(initialView, "Digite um comando shell...") || strings.Contains(initialView, "Digite um prompt") {
 		t.Fatalf("prompt box should not be rendered before first input:\n%s", initialView)
 	}
-	if !strings.Contains(initialView, "[NORMAL]") {
+	if !strings.Contains(initialView, "[NORMAL - CMD]") {
 		t.Fatalf("expected statusline badges visible below viewport:\n%s", initialView)
 	}
 
@@ -511,12 +512,12 @@ func TestPromptBoxHiddenUntilFirstInputAndSingleGreaterPrompt(t *testing.T) {
 
 	// Primeiro input revela a input box permanentemente na sessão.
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
-	for _, r := range "oi" {
+	for _, r := range "echo ok" {
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
 	}
 	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if cmd == nil {
-		t.Fatalf("expected agent cmd on submit, errMsg=%q", m.errMsg)
+		t.Fatalf("expected shell cmd on submit in INSERT - CMD, errMsg=%q", m.errMsg)
 	}
 	defer m.Cleanup()
 	if !m.showPromptBox() || m.mode != ModeNormal {
@@ -680,5 +681,89 @@ func TestNoDefaultHelpAndPersistentCommandSubPages(t *testing.T) {
 	m.executeCommand(":help")
 	if m.currentTab().Kind != TabDoc || !strings.Contains(m.currentTab().RawContent, "marshell") {
 		t.Fatalf("expected :help to open help in TabDoc, kind=%v", m.currentTab().Kind)
+	}
+}
+
+func TestInsertCmdAndAgentCycleWithAltW(t *testing.T) {
+	m, _, workDir := newTestAppModel(t)
+	defer m.Cleanup()
+
+	histFile := filepath.Join(t.TempDir(), ".bash_history")
+	if err := os.WriteFile(histFile, []byte("git status\nls -la\n"), 0o600); err != nil {
+		t.Fatalf("seed hist: %v", err)
+	}
+	m.SetShellHistoryPath(histFile)
+
+	// Começa em NORMAL - CMD.
+	if m.mode != ModeNormal || m.inputTarget != TargetCmd {
+		t.Fatalf("expected initial NORMAL - CMD, got mode=%v target=%v", m.mode, m.inputTarget)
+	}
+	if !strings.Contains(m.renderStatusLine(), "[NORMAL - CMD]") {
+		t.Fatalf("expected [NORMAL - CMD] in statusline, got %q", m.renderStatusLine())
+	}
+
+	// Alt+w em NORMAL cicla para NORMAL - AGENT e volta para NORMAL - CMD (também via CSI u).
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'w'}, Alt: true})
+	if m.inputTarget != TargetAgent || !strings.Contains(m.renderStatusLine(), "[NORMAL - AGENT]") {
+		t.Fatalf("expected NORMAL - AGENT after Alt+w, target=%v sl=%q", m.inputTarget, m.renderStatusLine())
+	}
+	type rawCSISeq []byte
+	m.Update(rawCSISeq("\x1b[119;3u")) // Alt+w via CSI u
+	if m.inputTarget != TargetCmd || !strings.Contains(m.renderStatusLine(), "[NORMAL - CMD]") {
+		t.Fatalf("expected NORMAL - CMD after CSI u Alt+w, target=%v sl=%q", m.inputTarget, m.renderStatusLine())
+	}
+
+	// Entra em INSERT - CMD, navega no histórico do terminal com Up e executa direto.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	if m.mode != ModeInsert || !strings.Contains(m.renderStatusLine(), "[INSERT - CMD]") {
+		t.Fatalf("expected [INSERT - CMD], mode=%v sl=%q", m.mode, m.renderStatusLine())
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if got := m.promptIn.Value(); got != "ls -la" {
+		t.Fatalf("expected terminal history 'ls -la' in INSERT - CMD, got %q", got)
+	}
+	_, cmdShell := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmdShell == nil {
+		t.Fatalf("expected shell execution from INSERT - CMD, errMsg=%q", m.errMsg)
+	}
+	if m.currentTab().Kind != TabShell || m.currentTab().ShellCmd != "ls -la" {
+		t.Fatalf("expected TabShell for 'ls -la', got kind=%v cmd=%q", m.currentTab().Kind, m.currentTab().ShellCmd)
+	}
+
+	// Comando `cd` direto em INSERT - CMD altera work_dir e etiqueta inferior.
+	subDir := filepath.Join(workDir, "subapp")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir subapp: %v", err)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	for _, r := range "cd subapp" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.session.Meta.WorkDir != subDir {
+		t.Fatalf("expected cd in INSERT - CMD to update work_dir to %s, got %s", subDir, m.session.Meta.WorkDir)
+	}
+	if !strings.Contains(m.renderStatusLine(), "subapp") {
+		t.Fatalf("expected statusline updated with subapp, got %q", m.renderStatusLine())
+	}
+
+	// Em INSERT - CMD, Alt+w cicla para INSERT - AGENT sem inserir 'w' e envia prompt ao agente.
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'w'}, Alt: true})
+	if m.mode != ModeInsert || m.inputTarget != TargetAgent || m.promptIn.Value() != "" {
+		t.Fatalf("expected clean INSERT - AGENT after Alt+w, mode=%v target=%v val=%q", m.mode, m.inputTarget, m.promptIn.Value())
+	}
+	if !strings.Contains(m.renderStatusLine(), "[INSERT - AGENT]") {
+		t.Fatalf("expected [INSERT - AGENT] in statusline, got %q", m.renderStatusLine())
+	}
+	for _, r := range "resuma o projeto" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	_, cmdAgent := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmdAgent == nil {
+		t.Fatalf("expected agent execution from INSERT - AGENT, errMsg=%q", m.errMsg)
+	}
+	if m.currentTab().Kind != TabChat || len(m.session.Messages) == 0 {
+		t.Fatalf("expected TabChat with recorded prompt, kind=%v msgs=%d", m.currentTab().Kind, len(m.session.Messages))
 	}
 }

@@ -50,6 +50,22 @@ func (m Mode) String() string {
 	}
 }
 
+type InputTarget int
+
+const (
+	TargetCmd InputTarget = iota
+	TargetAgent
+)
+
+func (t InputTarget) String() string {
+	switch t {
+	case TargetAgent:
+		return "AGENT"
+	default:
+		return "CMD"
+	}
+}
+
 type OverlayKind int
 
 const (
@@ -89,8 +105,9 @@ type AppModel struct {
 	runners    map[string]agent.AgentRunner
 	shellExec  *shell.Executor
 
-	mode    Mode
-	overlay OverlayKind
+	mode        Mode
+	inputTarget InputTarget
+	overlay     OverlayKind
 
 	// Sub-páginas (abas): 1/1 - [cmd], chat, doc ou vazio
 	tabs      []*Tab
@@ -130,12 +147,15 @@ type AppModel struct {
 	cwdFile              string
 	promptRevealed       bool
 
-	// Histórico compartilhado do terminal para :!cmd
-	shellHistPath    string
-	shellHistCache   []string
-	shellHistMatches []string
-	shellHistIdx     int
-	shellHistDraft   string
+	// Histórico compartilhado do terminal para :!cmd e INSERT - CMD
+	shellHistPath      string
+	shellHistCache     []string
+	shellHistMatches   []string
+	shellHistIdx       int
+	shellHistDraft     string
+	promptHistMatches  []string
+	promptHistIdx      int
+	promptHistDraft    string
 
 	// Busca no buffer ativo (/ + n/N)
 	searchQuery string
@@ -187,7 +207,7 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 	}
 
 	ta := textarea.New()
-	ta.Placeholder = "Digite um prompt... (Esc volta para NORMAL)"
+	ta.Placeholder = promptPlaceholderFor(TargetCmd)
 	ta.SetHeight(3)
 	ta.ShowLineNumbers = false
 	ta.EndOfBufferCharacter = ' '
@@ -217,6 +237,7 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 		runners:       runners,
 		shellExec:     shell.NewExecutor(),
 		mode:          ModeNormal,
+		inputTarget:   TargetCmd,
 		overlay:       OverlayNone,
 		tabs:          []*Tab{initialTab},
 		activeTab:     0,
@@ -228,7 +249,8 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 		md:            NewMarkdownRenderer(78),
 		shellHistPath: shell.ResolveHistoryPath(),
 		shellHistIdx:  -1,
-		statusMsg:     "i=INSERT | :=COMMAND | Ctrl+p=:dir | Ctrl+t=nova | Ctrl+w=fechar | :help",
+		promptHistIdx: -1,
+		statusMsg:     "i=INSERT | Alt+w=CMD/AGENT | :=TUI | Ctrl+p=:dir | Alt+1..9 | Ctrl+t/w | :help",
 	}
 	return m, nil
 }
@@ -314,11 +336,32 @@ func (m *AppModel) SetCwdFile(path string) {
 	m.persistCwdFile()
 }
 
-// SetShellHistoryPath define um caminho customizado para o arquivo de histórico de :!cmd.
+// SetShellHistoryPath define um caminho customizado para o arquivo de histórico de :!cmd e INSERT - CMD.
 func (m *AppModel) SetShellHistoryPath(path string) {
 	m.shellHistPath = strings.TrimSpace(path)
 	m.shellHistCache = nil
 	m.resetShellHistoryNav()
+	m.resetPromptShellHistoryNav()
+}
+
+func promptPlaceholderFor(t InputTarget) string {
+	if t == TargetAgent {
+		return "Digite um prompt para o agente... (Alt+w muda para CMD | Esc NORMAL)"
+	}
+	return "Digite um comando shell... (↑/↓ histórico | Alt+w muda para AGENT | Esc NORMAL)"
+}
+
+func (m *AppModel) toggleInputTarget() {
+	if m.inputTarget == TargetCmd {
+		m.inputTarget = TargetAgent
+		m.statusMsg = "Modo AGENT ativo (Alt+w alterna para CMD)."
+	} else {
+		m.inputTarget = TargetCmd
+		m.shellHistCache, _ = shell.LoadHistory(m.shellHistPath)
+		m.statusMsg = "Modo CMD ativo (Alt+w alterna para AGENT)."
+	}
+	m.promptIn.Placeholder = promptPlaceholderFor(m.inputTarget)
+	m.resetPromptShellHistoryNav()
 }
 
 func (m *AppModel) showPromptBox() bool {
@@ -541,6 +584,12 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		default:
 			return m.updateNormal(msg)
 		}
+
+	default:
+		if !m.isPickerOverlay() && (m.mode == ModeNormal || m.mode == ModeInsert) && isCSIToggleTargetMsg(msg) {
+			m.toggleInputTarget()
+			return m, nil
+		}
 	}
 
 	return m, nil
@@ -671,6 +720,11 @@ func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "i":
 		m.mode = ModeInsert
 		m.errMsg = ""
+		if m.inputTarget == TargetCmd {
+			m.shellHistCache, _ = shell.LoadHistory(m.shellHistPath)
+		}
+		m.resetPromptShellHistoryNav()
+		m.promptIn.Placeholder = promptPlaceholderFor(m.inputTarget)
 		m.relayout()
 		m.promptIn.Focus()
 		return m, textarea.Blink
@@ -694,6 +748,10 @@ func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		m.errMsg = ""
 	default:
+		if isToggleTargetKey(msg) {
+			m.toggleInputTarget()
+			return m, nil
+		}
 		if num, ok := parseAltDigitKey(msg.String()); ok {
 			m.selectTab(num)
 			return m, nil
@@ -703,14 +761,33 @@ func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *AppModel) updateInsert(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if isToggleTargetKey(msg) {
+		m.toggleInputTarget()
+		return m, nil
+	}
+
 	if msg.String() == "esc" {
 		m.mode = ModeNormal
 		m.promptIn.Blur()
+		m.resetPromptShellHistoryNav()
 		if strings.TrimSpace(m.promptIn.Value()) != "" {
 			m.promptRevealed = true
 		}
 		m.relayout()
 		return m, nil
+	}
+
+	if m.inputTarget == TargetCmd && !strings.Contains(m.promptIn.Value(), "\n") {
+		switch msg.String() {
+		case "up":
+			m.navigatePromptShellHistory(-1)
+			return m, nil
+		case "down":
+			if m.promptHistIdx >= 0 {
+				m.navigatePromptShellHistory(1)
+				return m, nil
+			}
+		}
 	}
 
 	if m.isSubmitKey(msg) {
@@ -719,21 +796,124 @@ func (m *AppModel) updateInsert(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.promptIn.Reset()
+		m.resetPromptShellHistoryNav()
 		m.mode = ModeNormal
 		m.promptIn.Blur()
 		m.promptRevealed = true
 		m.relayout()
+		if m.inputTarget == TargetCmd {
+			return m.executeShellInput(text)
+		}
 		return m.startAgentPrompt(m.activeAgentName(), text, "")
 	}
 
 	if m.cfg.SubmitKey == "enter" && msg.String() == "alt+enter" {
+		m.resetPromptShellHistoryNav()
 		m.promptIn.InsertString("\n")
 		return m, nil
 	}
 
+	prev := m.promptIn.Value()
 	var cmd tea.Cmd
 	m.promptIn, cmd = m.promptIn.Update(msg)
+	if m.promptIn.Value() != prev {
+		m.resetPromptShellHistoryNav()
+	}
 	return m, cmd
+}
+
+func (m *AppModel) resetPromptShellHistoryNav() {
+	m.promptHistIdx = -1
+	m.promptHistDraft = ""
+	m.promptHistMatches = nil
+}
+
+func (m *AppModel) navigatePromptShellHistory(delta int) {
+	if m.promptHistIdx == -1 {
+		if delta >= 0 {
+			return
+		}
+		if len(m.shellHistCache) == 0 {
+			m.shellHistCache, _ = shell.LoadHistory(m.shellHistPath)
+		}
+		m.promptHistDraft = m.promptIn.Value()
+		prefix := strings.TrimSpace(m.promptHistDraft)
+		var matches []string
+		for _, entry := range m.shellHistCache {
+			if prefix == "" || strings.HasPrefix(entry, prefix) {
+				matches = append(matches, entry)
+			}
+		}
+		if len(matches) == 0 {
+			return
+		}
+		m.promptHistMatches = matches
+		m.promptHistIdx = len(matches) - 1
+		m.promptIn.SetValue(matches[m.promptHistIdx])
+		m.promptIn.CursorEnd()
+		return
+	}
+
+	next := m.promptHistIdx + delta
+	if next < 0 {
+		next = 0
+	}
+	if next >= len(m.promptHistMatches) {
+		draft := m.promptHistDraft
+		m.resetPromptShellHistoryNav()
+		m.promptIn.SetValue(draft)
+		m.promptIn.CursorEnd()
+		return
+	}
+	m.promptHistIdx = next
+	m.promptIn.SetValue(m.promptHistMatches[m.promptHistIdx])
+	m.promptIn.CursorEnd()
+}
+
+// executeShellInput executa um comando digitado diretamente em INSERT - CMD.
+// Comandos `cd` simples atualizam work_dir e o diretório real do processo diretamente.
+func (m *AppModel) executeShellInput(command string) (tea.Model, tea.Cmd) {
+	trimmed := strings.TrimSpace(command)
+	if trimmed == "" {
+		return m, nil
+	}
+	if target, isSimpleCD, err := parseSimpleCDCommand(trimmed, m.session.Meta.WorkDir); isSimpleCD {
+		_ = shell.AppendHistory(m.shellHistPath, trimmed)
+		m.shellHistCache, _ = shell.LoadHistory(m.shellHistPath)
+		if err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		if err := m.applyWorkDir(target); err != nil {
+			m.errMsg = err.Error()
+			return m, nil
+		}
+		m.errMsg = ""
+		m.statusMsg = fmt.Sprintf("work_dir alterado para %s", shortenHome(target))
+		return m, nil
+	}
+	return m.startShellCommand(trimmed)
+}
+
+func parseSimpleCDCommand(command, currentWorkDir string) (target string, isSimpleCD bool, err error) {
+	if strings.ContainsAny(command, "|&;><$`\n") {
+		return "", false, nil
+	}
+	tokens, parseErr := splitArgs(command)
+	if parseErr != nil || len(tokens) == 0 || tokens[0] != "cd" {
+		return "", false, nil
+	}
+	if len(tokens) > 2 {
+		return "", true, fmt.Errorf("uso: cd [diretório]")
+	}
+	if len(tokens) == 1 {
+		return config.ExpandPath("~"), true, nil
+	}
+	dest := config.ExpandPath(tokens[1])
+	if !filepath.IsAbs(dest) {
+		dest = filepath.Join(currentWorkDir, dest)
+	}
+	return filepath.Clean(dest), true, nil
 }
 
 func (m *AppModel) isSubmitKey(msg tea.KeyMsg) bool {
@@ -920,7 +1100,7 @@ func (m *AppModel) executeCommand(raw string) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case CmdShell:
-		return m.startShellCommand(cmd.ShellCmd)
+		return m.executeShellInput(cmd.ShellCmd)
 
 	case CmdDir:
 		if cmd.DirPath == "" {
@@ -1766,8 +1946,9 @@ Orquestrador TUI de subagentes com separação explícita de diretórios:
 - `+"`Alt+1`..`Alt+9`"+` — alternar sub-página (`+"`1/1 - [cmd]`"+`)
 - `+"`Ctrl+t`"+` — abrir nova sub-página vazia
 - `+"`Ctrl+w`"+` — fechar sub-página atual (encerra o comando dela se ativo)
-- `+"`i`"+` — entrar em `+"`INSERT`"+` (enviar prompt)
-- `+"`:`"+` — entrar em `+"`COMMAND`"+`
+- `+"`i`"+` — entrar em `+"`INSERT - CMD`"+` ou `+"`INSERT - AGENT`"+`
+- `+"`Alt+w`"+` — alternar entre modo `+"`CMD`"+` (comandos shell) e `+"`AGENT`"+` (prompts para subagentes)
+- `+"`:`"+` — entrar em `+"`COMMAND`"+` (comandos da TUI)
 - `+"`Ctrl+p`"+` — picker fuzzy Telescope (`+"`:dir`"+`)
 - `+"`Ctrl+c`"+` — cancela comando/agente ativo ou encerra o marshell
 
@@ -1817,7 +1998,11 @@ func (m *AppModel) View() string {
 	if m.showPromptBox() {
 		promptStyle := m.styles.PromptBox
 		if m.mode == ModeInsert {
-			promptStyle = m.styles.PromptBoxFocus
+			if m.inputTarget == TargetCmd {
+				promptStyle = m.styles.PromptBoxCmd
+			} else {
+				promptStyle = m.styles.PromptBoxFocus
+			}
 		}
 		promptBox := promptStyle.Width(max(10, m.width-2)).Render(m.promptIn.View())
 		parts = append(parts, promptBox)
@@ -1829,9 +2014,15 @@ func (m *AppModel) View() string {
 
 func (m *AppModel) renderStatusLine() string {
 	var modeStyle lipgloss.Style
+	modeLabel := m.mode.String()
 	switch m.mode {
 	case ModeInsert:
-		modeStyle = m.styles.ModeInsert
+		modeLabel = fmt.Sprintf("INSERT - %s", m.inputTarget.String())
+		if m.inputTarget == TargetCmd {
+			modeStyle = m.styles.ModeInsertCmd
+		} else {
+			modeStyle = m.styles.ModeInsert
+		}
 	case ModeCommand:
 		modeStyle = m.styles.ModeCommand
 	case ModeSearch:
@@ -1839,9 +2030,14 @@ func (m *AppModel) renderStatusLine() string {
 	case ModeConfirmDir:
 		modeStyle = m.styles.ModeConfirm
 	default:
-		modeStyle = m.styles.ModeNormal
+		modeLabel = fmt.Sprintf("NORMAL - %s", m.inputTarget.String())
+		if m.inputTarget == TargetCmd {
+			modeStyle = m.styles.ModeNormalCmd
+		} else {
+			modeStyle = m.styles.ModeNormal
+		}
 	}
-	modeBadge := modeStyle.Render("[" + m.mode.String() + "]")
+	modeBadge := modeStyle.Render("[" + modeLabel + "]")
 
 	tab := m.currentTab()
 	spinView := ""

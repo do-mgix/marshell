@@ -3,11 +3,14 @@ package tui
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"strconv"
 	"strings"
 
 	"marshell/internal/shell"
 
 	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
 )
 
 // TabKind identifica o tipo de conteúdo exibido em uma sub-página (aba).
@@ -101,4 +104,42 @@ func parseAltDigitKey(key string) (int, bool) {
 		return int(key[4] - '0'), true
 	}
 	return 0, false
+}
+
+// isToggleTargetKey reconhece Left/Right Alt+w para ciclar entre CMD e AGENT.
+func isToggleTargetKey(msg tea.KeyMsg) bool {
+	s := strings.ToLower(msg.String())
+	return s == "alt+w"
+}
+
+// isCSIToggleTargetMsg detecta Alt+w enviado via CSI u (\x1b[119;3u / \x1b[87;3u) ou
+// xterm modifyOtherKeys (\x1b[27;3;119~ / \x1b[27;3;87~) em terminais que usam protocolos estendidos.
+func isCSIToggleTargetMsg(msg tea.Msg) bool {
+	rv := reflect.ValueOf(msg)
+	if !rv.IsValid() || rv.Kind() != reflect.Slice || rv.Type().Elem().Kind() != reflect.Uint8 {
+		return false
+	}
+	seq := make([]byte, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		seq[i] = byte(rv.Index(i).Uint())
+	}
+	if len(seq) < 6 || seq[0] != 0x1b || seq[1] != '[' {
+		return false
+	}
+	last := seq[len(seq)-1]
+	parts := strings.Split(string(seq[2:len(seq)-1]), ";")
+	isW := func(code int) bool { return code == 'w' || code == 'W' }
+	isAltMod := func(mod int) bool { return mod > 1 && ((mod-1)&2) != 0 }
+
+	if last == 'u' && len(parts) >= 2 {
+		code, err1 := strconv.Atoi(strings.SplitN(parts[0], ":", 2)[0])
+		mod, err2 := strconv.Atoi(strings.SplitN(parts[1], ":", 2)[0])
+		return err1 == nil && err2 == nil && isW(code) && isAltMod(mod)
+	}
+	if last == '~' && len(parts) == 3 && parts[0] == "27" {
+		mod, err1 := strconv.Atoi(parts[1])
+		code, err2 := strconv.Atoi(parts[2])
+		return err1 == nil && err2 == nil && isW(code) && isAltMod(mod)
+	}
+	return false
 }
