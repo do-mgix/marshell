@@ -508,13 +508,13 @@ func TestPromptBoxHiddenUntilFirstInputAndSingleGreaterPrompt(t *testing.T) {
 		t.Fatalf("expected exactly one '> ' prompt in input box, got %d:\n%s", got, promptRendered)
 	}
 
-	// Esc sem digitar nada volta a esconder a input box.
+	// Esc volta para NORMAL e esconde a input box novamente (mesmo após digitar ou enviar).
 	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	if m.showPromptBox() {
-		t.Fatal("expected prompt box hidden again after Esc with empty input")
+		t.Fatal("expected prompt box hidden in NORMAL mode after Esc")
 	}
 
-	// Primeiro input revela a input box permanentemente na sessão.
+	// Após enviar um input e retornar para NORMAL, a input box continua escondida.
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
 	for _, r := range "echo ok" {
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
@@ -524,8 +524,8 @@ func TestPromptBoxHiddenUntilFirstInputAndSingleGreaterPrompt(t *testing.T) {
 		t.Fatalf("expected shell cmd on submit in INSERT - CMD, errMsg=%q", m.errMsg)
 	}
 	defer m.Cleanup()
-	if !m.showPromptBox() || m.mode != ModeNormal {
-		t.Fatalf("expected prompt box to stay visible after first input, revealed=%v mode=%v", m.promptRevealed, m.mode)
+	if m.showPromptBox() || m.mode != ModeNormal {
+		t.Fatalf("expected prompt box hidden again in NORMAL mode after submit, show=%v mode=%v", m.showPromptBox(), m.mode)
 	}
 }
 

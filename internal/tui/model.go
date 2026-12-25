@@ -156,7 +156,6 @@ type AppModel struct {
 	pendingSwitchChoice  int // 0 = OK, 1 = SHARE CONTEXT
 	pendingSharedContext string
 	cwdFile              string
-	promptRevealed       bool
 
 	// Histórico compartilhado do terminal para :!cmd e INSERT - CMD
 	shellHistPath      string
@@ -410,7 +409,7 @@ func (m *AppModel) toggleInputTarget() {
 }
 
 func (m *AppModel) showPromptBox() bool {
-	return m.promptRevealed || m.mode == ModeInsert
+	return m.mode == ModeInsert
 }
 
 func (m *AppModel) currentTab() *Tab {
@@ -876,9 +875,6 @@ func (m *AppModel) updateInsert(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = ModeNormal
 		m.promptIn.Blur()
 		m.resetPromptShellHistoryNav()
-		if strings.TrimSpace(m.promptIn.Value()) != "" {
-			m.promptRevealed = true
-		}
 		m.relayout()
 		return m, nil
 	}
@@ -905,7 +901,6 @@ func (m *AppModel) updateInsert(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.resetPromptShellHistoryNav()
 		m.mode = ModeNormal
 		m.promptIn.Blur()
-		m.promptRevealed = true
 		m.relayout()
 		if m.inputTarget == TargetCmd {
 			return m.executeShellInput(text)
@@ -2019,7 +2014,6 @@ func (m *AppModel) startAgentPrompt(agentName, prompt, specFile string) (tea.Mod
 	if specFile != "" {
 		displayPrompt = fmt.Sprintf("[dispatch -> %s | spec: %s]\n\n%s", agentName, shortenHome(specFile), prompt)
 	}
-	m.promptRevealed = true
 	m.relayout()
 	if err := m.sessions.AppendMessage(m.session, session.Message{
 		Role:    session.RoleUser,
@@ -2458,7 +2452,6 @@ func (m *AppModel) handleReset() (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.session = fresh
-		m.promptRevealed = false
 		m.relayout()
 		notice := fmt.Sprintf("Sessão `%s` rotacionada para `%s` (contexto limpo para `%s`).", oldID, fresh.Meta.ID, agentName)
 		if archived != "" {
@@ -2516,7 +2509,6 @@ func (m *AppModel) handleSessionCommand(cmd Command) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.session = s
-		m.promptRevealed = false
 		m.historyWidth = 0
 		if chatTab, _ := m.findChatTab(); chatTab != nil {
 			chatTab.AutoScroll = true
@@ -2557,7 +2549,6 @@ func (m *AppModel) loadSessionByID(id string) (tea.Model, tea.Cmd) {
 	m.closeAllAgentProcs()
 	m.pendingSharedContext = ""
 	m.session = s
-	m.promptRevealed = len(s.Messages) > 0
 	if s.Meta.WorkDir != "" {
 		if info, err := os.Stat(s.Meta.WorkDir); err == nil && info.IsDir() {
 			_ = os.Chdir(s.Meta.WorkDir)
