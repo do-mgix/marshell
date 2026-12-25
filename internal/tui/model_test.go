@@ -1661,8 +1661,8 @@ cat
 		t.Fatalf("page 2 content MUST NOT be rendered while locked on page 1:\n%s", tab.RawContent)
 	}
 	argsBytes, _ := os.ReadFile(lastArgsFile)
-	if !strings.Contains(string(argsBytes), "--height ") {
-		t.Fatalf("expected --height flag passed to vista --static, got %q", string(argsBytes))
+	if strings.TrimSpace(string(argsBytes)) != "" {
+		t.Fatalf("expected vista invoked without auto-injected flags so its dotfiles take precedence, got %q", string(argsBytes))
 	}
 
 	// Chunk 2 chega com mais 35 linhas enquanto ainda está streaming:

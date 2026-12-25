@@ -2953,6 +2953,17 @@ func (m *AppModel) findTabByID(id int) *Tab {
 	return nil
 }
 
+func clampFrameHeight(frame string, maxRows int) string {
+	if maxRows <= 0 || frame == "" {
+		return frame
+	}
+	lines := strings.Split(frame, "\n")
+	if len(lines) <= maxRows {
+		return frame
+	}
+	return strings.Join(lines[:maxRows], "\n")
+}
+
 func visiblePageCharRange(fullText string, yOffset, height int) (int, int) {
 	lines := strings.Split(fullText, "\n")
 	if len(lines) == 0 {
@@ -3027,6 +3038,7 @@ func (m *AppModel) syncVistaLazyBuffer(tab *Tab, pages []string, forceRender boo
 		}
 		return false, false
 	}
+	out = clampFrameHeight(out, height)
 
 	m.vistaActiveLastRender = true
 	m.vistaLastErr = ""

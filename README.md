@@ -97,9 +97,9 @@ default_agent = "agy-research"
 [vista]
 enabled = true
 binary = "vista"
-# Vazio por padrão para usar o novo estilo nativo do vista (fonte TrueType Arial + tema azul/amarelo).
+# Vazio por padrão: nenhuma flag é injetada pelo marshell, delegando 100% aos dotfiles/padrões do vista.
 static_args = []
-play_args = ["--anim", "typewriter", "--fps", "30"]
+play_args = []
 
 favorite_dirs = [
   "~/.marshell/docs",
@@ -165,7 +165,7 @@ args = ["-s", "{{session_id}}", "--save-session", "{{prompt}}"]
 4. **Executar comandos shell ou servidores diretamente em `INSERT - CMD`:**
    - Pressione `i` no modo `[NORMAL - CMD]` para entrar em `[INSERT - CMD]` e digite comandos diretamente (`git status`, `go test ./...`, `cd ~/projeto`, `npm run dev`), usando `↑`/`↓` para navegar no histórico real do terminal.
    - Use `Alt+w` (em `NORMAL` ou `INSERT`) para alternar entre **`CMD`** (comandos shell) e **`AGENT`** (prompts para subagentes).
-   - Cada comando abre uma sub-página persistente (`1/1 - [cmd]`) que salva **todo o output no buffer completo** e renderiza com **lazy loading** via **`vista --static --height <H>`**: apenas o limite da Página 1 é renderizado (travando o terminal sem descer nem continuar renderizando páginas seguintes), e as demais páginas (`Página 1/N`) são carregadas sob demanda ao navegar com `←`/`→` ou `j`/`l` (`Space`/`Esc` conclui o `typewriter`; `/vista toggle` alterna para texto puro/`glamour`).
+   - Cada comando abre uma sub-página persistente (`1/1 - [cmd]`) que salva **todo o output no buffer completo** e renderiza com **lazy loading** via **`vista`** (invocado sem flags automáticas para respeitar os dotfiles do `vista`): apenas o limite da Página 1 é renderizado (travando o terminal sem descer nem continuar renderizando páginas seguintes), e as demais páginas (`Página 1/N`) são carregadas sob demanda ao navegar com `←`/`→` ou `j`/`l` (`Space`/`Esc` conclui o `typewriter`; `/vista toggle` alterna para texto puro/`glamour`).
    - Navegue entre sub-páginas com `Alt+1`..`Alt+9`, abra uma tela vazia com `Ctrl+t` e feche a sub-página atual com `Ctrl+w`.
 5. **Resetar contexto de forma segura (`:reset`):**
    - Com agentes `agy`, `:reset` **nunca apaga pastas globais como `~/.gemini` ou `~/.marshell`**: ele arquiva o JSONL atual em `~/.marshell/sessions/archive/` e rotaciona para um novo `session_id` limpo, sem chamar nenhum LLM.

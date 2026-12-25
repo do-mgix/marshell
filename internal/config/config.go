@@ -33,7 +33,7 @@ default_agent = "agy-research"
 enabled = true
 binary = "vista"
 static_args = []
-play_args = ["--anim", "typewriter", "--fps", "30"]
+play_args = []
 
 favorite_dirs = [
   "~/.marshell/docs",

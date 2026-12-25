@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -103,17 +102,6 @@ func (v *VistaRenderer) resolveBinary() (string, error) {
 	return exec.LookPath(bin)
 }
 
-func argsContainFlag(args []string, flagName string) bool {
-	single := "-" + flagName
-	double := "--" + flagName
-	for _, a := range args {
-		if a == single || a == double || strings.HasPrefix(a, single+"=") || strings.HasPrefix(a, double+"=") {
-			return true
-		}
-	}
-	return false
-}
-
 func (v *VistaRenderer) StaticArgs() []string {
 	if v == nil {
 		return nil
@@ -123,33 +111,21 @@ func (v *VistaRenderer) StaticArgs() []string {
 	return append([]string(nil), v.staticArgs...)
 }
 
-// BuildStaticArgs monta os argumentos para `vista --static --width <W> [static_args...]`.
+// BuildStaticArgs retorna apenas as flags extras configuradas em static_args (vazio por padrão),
+// deixando que o `vista` detecte o modo estático via pipe e aplique seus próprios dotfiles/padrões.
 func (v *VistaRenderer) BuildStaticArgs(width int) []string {
 	return v.BuildStaticArgsWithHeight(width, 0)
 }
 
-// BuildStaticArgsWithHeight monta os argumentos para `vista --static --width <W> [--height <H>] [static_args...]`.
-// Quando height > 0, trava a altura do frame no `vista` para exatamente 1 página (sem overflow vertical).
-func (v *VistaRenderer) BuildStaticArgsWithHeight(width, height int) []string {
+// BuildStaticArgsWithHeight retorna apenas as flags extras configuradas em static_args,
+// sem injetar flags automáticas para não sobrescrever os dotfiles do `vista`.
+func (v *VistaRenderer) BuildStaticArgsWithHeight(_, _ int) []string {
 	v.mu.Lock()
-	extra := append([]string(nil), v.staticArgs...)
-	v.mu.Unlock()
-
-	args := []string{"--static"}
-	if width > 0 && !argsContainFlag(extra, "width") {
-		args = append(args, "--width", strconv.Itoa(width))
+	defer v.mu.Unlock()
+	if len(v.staticArgs) == 0 {
+		return nil
 	}
-	if height > 0 && !argsContainFlag(extra, "height") {
-		args = append(args, "--height", strconv.Itoa(height))
-	}
-	if !argsContainFlag(extra, "format") {
-		args = append(args, "--format", "md")
-	}
-	if !argsContainFlag(extra, "max-chars") {
-		args = append(args, "--max-chars", "0")
-	}
-	args = append(args, extra...)
-	return args
+	return append([]string(nil), v.staticArgs...)
 }
 
 // FormatShellOutputAsMarkdown converte a saída de comandos shell (como `ls`, `git status`)
@@ -181,20 +157,14 @@ func FormatShellOutputAsMarkdown(command, rawOutput string) string {
 	return sb.String()
 }
 
-// BuildPlayArgs monta os argumentos para `vista --play [play_args...] <arquivo>`,
-// garantindo a animação `typewriter` por padrão caso `--anim` não tenha sido especificado.
+// BuildPlayArgs retorna apenas as flags extras configuradas em play_args seguidas do arquivo,
+// sem injetar flags automáticas para que o `vista` use seus próprios dotfiles/padrões no TTY.
 func (v *VistaRenderer) BuildPlayArgs(filePath string) []string {
 	v.mu.Lock()
 	extra := append([]string(nil), v.playArgs...)
 	v.mu.Unlock()
 
-	args := []string{"--play"}
-	if !argsContainFlag(extra, "anim") {
-		args = append(args, "--anim", "typewriter")
-	}
-	if !argsContainFlag(extra, "fps") && os.Getenv("SSH_CONNECTION") != "" {
-		args = append(args, "--fps", "15")
-	}
+	var args []string
 	args = append(args, extra...)
 	if filePath != "" {
 		args = append(args, filePath)

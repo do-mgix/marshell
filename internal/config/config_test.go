@@ -25,7 +25,7 @@ func TestLoadAndDefaults(t *testing.T) {
 	if cfg.SubmitKey != "enter" {
 		t.Fatalf("expected submit_key=enter, got %q", cfg.SubmitKey)
 	}
-	if !cfg.Vista.Enabled || cfg.Vista.Binary != "vista" || len(cfg.Vista.StaticArgs) != 0 || len(cfg.Vista.PlayArgs) == 0 {
+	if !cfg.Vista.Enabled || cfg.Vista.Binary != "vista" || len(cfg.Vista.StaticArgs) != 0 || len(cfg.Vista.PlayArgs) != 0 {
 		t.Fatalf("unexpected default [vista] config: %+v", cfg.Vista)
 	}
 	if strings.HasPrefix(cfg.ResearchDir, "~") {

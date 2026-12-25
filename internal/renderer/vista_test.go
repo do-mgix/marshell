@@ -12,6 +12,19 @@ import (
 )
 
 func TestVistaBuildArgs(t *testing.T) {
+	// Por padrão (sem static_args/play_args), nenhuma flag é injetada para respeitar os dotfiles do vista.
+	vDefault := NewVistaRenderer(config.VistaConfig{
+		Enabled: true,
+		Binary:  "vista",
+	})
+	if got := vDefault.BuildStaticArgs(84); len(got) != 0 {
+		t.Fatalf("expected no default static args, got %#v", got)
+	}
+	if got := vDefault.BuildPlayArgs("/tmp/doc.md"); !reflect.DeepEqual(got, []string{"/tmp/doc.md"}) {
+		t.Fatalf("expected only file path in default play args, got %#v", got)
+	}
+
+	// Quando o usuário define static_args/play_args explícitos, repassa exatamente essas flags.
 	v := NewVistaRenderer(config.VistaConfig{
 		Enabled:    true,
 		Binary:     "vista",
@@ -20,34 +33,15 @@ func TestVistaBuildArgs(t *testing.T) {
 	})
 
 	gotStatic := v.BuildStaticArgs(84)
-	wantStatic := []string{"--static", "--width", "84", "--format", "md", "--max-chars", "0", "--bg", "#11111b", "--margin", "2"}
+	wantStatic := []string{"--bg", "#11111b", "--margin", "2"}
 	if !reflect.DeepEqual(gotStatic, wantStatic) {
 		t.Fatalf("unexpected static args:\n got: %#v\nwant: %#v", gotStatic, wantStatic)
 	}
 
-	// Sem --anim explícito em play_args, deve injetar --anim typewriter.
-	t.Setenv("SSH_CONNECTION", "")
 	gotPlay := v.BuildPlayArgs("/tmp/doc.md")
-	wantPlay := []string{"--play", "--anim", "typewriter", "--fps", "30", "/tmp/doc.md"}
+	wantPlay := []string{"--fps", "30", "/tmp/doc.md"}
 	if !reflect.DeepEqual(gotPlay, wantPlay) {
 		t.Fatalf("unexpected play args:\n got: %#v\nwant: %#v", gotPlay, wantPlay)
-	}
-
-	// Quando --anim, --width e --max-chars já estão configurados pelo usuário, não duplica.
-	vCustom := NewVistaRenderer(config.VistaConfig{
-		Enabled:    true,
-		StaticArgs: []string{"--width", "60", "--format=json", "--max-chars", "500"},
-		PlayArgs:   []string{"--anim", "fade", "--fps", "15"},
-	})
-	gotCustomStatic := vCustom.BuildStaticArgs(100)
-	wantCustomStatic := []string{"--static", "--width", "60", "--format=json", "--max-chars", "500"}
-	if !reflect.DeepEqual(gotCustomStatic, wantCustomStatic) {
-		t.Fatalf("unexpected custom static args:\n got: %#v\nwant: %#v", gotCustomStatic, wantCustomStatic)
-	}
-	gotCustomPlay := vCustom.BuildPlayArgs("/tmp/doc.json")
-	wantCustomPlay := []string{"--play", "--anim", "fade", "--fps", "15", "/tmp/doc.json"}
-	if !reflect.DeepEqual(gotCustomPlay, wantCustomPlay) {
-		t.Fatalf("unexpected custom play args:\n got: %#v\nwant: %#v", gotCustomPlay, wantCustomPlay)
 	}
 }
 
@@ -74,7 +68,7 @@ cat
 	if err != nil {
 		t.Fatalf("RenderStatic error: %v", err)
 	}
-	if !strings.Contains(out1, "--static --width 72 --format md --max-chars 0 --margin 2") || !strings.Contains(out1, "# Olá") {
+	if !strings.Contains(out1, "VISTA[--margin 2]") || !strings.Contains(out1, "# Olá") {
 		t.Fatalf("unexpected RenderStatic output: %q", out1)
 	}
 
@@ -140,7 +134,7 @@ func TestVistaPreparePlayContentCmd(t *testing.T) {
 	if err != nil || string(data) != "# Resposta\nConteúdo" {
 		t.Fatalf("unexpected temp file content: %q (err=%v)", string(data), err)
 	}
-	wantArgs := []string{fakeBin, "--play", "--anim", "typewriter", "--fps", "24", tmpPath}
+	wantArgs := []string{fakeBin, "--fps", "24", tmpPath}
 	if !reflect.DeepEqual(cmd.Args, wantArgs) {
 		t.Fatalf("unexpected play cmd args:\n got: %#v\nwant: %#v", cmd.Args, wantArgs)
 	}
@@ -189,19 +183,16 @@ func TestVistaBuildStaticArgsWithHeight(t *testing.T) {
 		Enabled: true,
 		Binary:  "vista",
 	})
-	got := v.BuildStaticArgsWithHeight(90, 22)
-	want := []string{"--static", "--width", "90", "--height", "22", "--format", "md", "--max-chars", "0"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("unexpected static args with height:\n got: %#v\nwant: %#v", got, want)
+	if got := v.BuildStaticArgsWithHeight(90, 22); len(got) != 0 {
+		t.Fatalf("expected zero auto-injected flags when static_args is empty, got %#v", got)
 	}
 
-	// Não duplica --height se o usuário já passou em static_args.
 	vCustom := NewVistaRenderer(config.VistaConfig{
 		Enabled:    true,
 		StaticArgs: []string{"--height", "15"},
 	})
 	gotCustom := vCustom.BuildStaticArgsWithHeight(90, 22)
-	wantCustom := []string{"--static", "--width", "90", "--format", "md", "--max-chars", "0", "--height", "15"}
+	wantCustom := []string{"--height", "15"}
 	if !reflect.DeepEqual(gotCustom, wantCustom) {
 		t.Fatalf("unexpected custom height args:\n got: %#v\nwant: %#v", gotCustom, wantCustom)
 	}

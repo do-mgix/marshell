@@ -22,7 +22,7 @@ default_agent = "agy-research"
 enabled = true
 binary = "vista"
 static_args = []
-play_args = ["--anim", "typewriter", "--fps", "30"]
+play_args = []
 
 # Diretórios favoritos exibidos no picker Telescope (/dir ou Ctrl+p)
 favorite_dirs = [
