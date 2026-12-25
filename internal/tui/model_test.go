@@ -6,9 +6,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"marshell/internal/agent"
 	"marshell/internal/config"
+	"marshell/internal/session"
 	"marshell/internal/shell"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -1070,5 +1072,137 @@ func TestCtrlAAgentPickerDiscoversAichatAndAgyModelsAndYolo(t *testing.T) {
 	if m.activeAgentName() != "aichat-research" || m.activeAgentModel() != "gemini:gemini-3.5-flash" {
 		t.Fatalf("expected active aichat-research with gemini:gemini-3.5-flash, got agent=%q model=%q",
 			m.activeAgentName(), m.activeAgentModel())
+	}
+}
+
+func TestSwitchProviderMidConversationPromptsOKOrShareContext(t *testing.T) {
+	tmp := t.TempDir()
+	researchDir := filepath.Join(tmp, "docs")
+	workDir := filepath.Join(tmp, "work")
+	_ = os.MkdirAll(researchDir, 0o755)
+	_ = os.MkdirAll(workDir, 0o755)
+
+	capturedPromptFile := filepath.Join(tmp, "captured_prompt.txt")
+
+	cfg := &config.Config{
+		ResearchDir:  researchDir,
+		DefaultAgent: "agy-research",
+		SubmitKey:    "enter",
+		SessionsDir:  filepath.Join(tmp, "sessions"),
+		Agents: []config.AgentConfig{
+			{
+				Name:    "agy-research",
+				Role:    config.RoleResearch,
+				Mode:    config.ModeStream,
+				Type:    "cli",
+				Command: "sh",
+				Args:    []string{"-c", `printf "ok-agy"`},
+			},
+			{
+				Name:    "aichat-research",
+				Role:    config.RoleResearch,
+				Mode:    config.ModeStream,
+				Type:    "cli",
+				Command: "sh",
+				Args:    []string{"-c", `printf "%s" "$1" > "$2"; printf "ok-aichat"`, "_", "{{prompt}}", capturedPromptFile},
+			},
+		},
+	}
+
+	if origWD, err := os.Getwd(); err == nil {
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+	}
+	m, err := NewAppModel(cfg, workDir)
+	if err != nil {
+		t.Fatalf("NewAppModel error: %v", err)
+	}
+	m.SetShellHistoryPath(filepath.Join(tmp, ".bash_history"))
+	m.SetModelDiscoverer(nil)
+	m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+	defer m.Cleanup()
+
+	// Simula conversa em andamento no agy-research.
+	_ = m.sessions.AppendMessage(m.session, session.Message{
+		Role:    session.RoleUser,
+		Agent:   "agy-research",
+		Dir:     researchDir,
+		Content: "Explique a arquitetura do marshell",
+	})
+	_ = m.sessions.AppendMessage(m.session, session.Message{
+		Role:    session.RoleAgent,
+		Agent:   "agy-research",
+		Dir:     researchDir,
+		Content: "O marshell usa Bubble Tea e separa pesquisa em ~/.marshell/docs.",
+	})
+	origSessID := m.session.Meta.ID
+
+	// 1. Tentar mudar para aichat-research abre o modal de confirmação OK / SHARE CONTEXT.
+	m.executeCommand("/agent aichat-research")
+	if m.mode != ModeConfirmAgentSwitch {
+		t.Fatalf("expected ModeConfirmAgentSwitch when switching provider mid-conversation, got %v", m.mode)
+	}
+	view := m.View()
+	for _, want := range []string{"não vai herdar o contexto", "OK", "SHARE CONTEXT"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected %q in switch modal view:\n%s", want, view)
+		}
+	}
+
+	// Esc cancela mantendo agente e sessão atuais.
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.mode != ModeNormal || m.activeAgentName() != "agy-research" || m.session.Meta.ID != origSessID {
+		t.Fatalf("expected Esc to cancel switch, mode=%v agent=%s id=%s", m.mode, m.activeAgentName(), m.session.Meta.ID)
+	}
+
+	// 2. Escolher SHARE CONTEXT (Tab + Enter) cria novo teleport e prepara o contexto compartilhado.
+	m.executeCommand("/agent aichat-research")
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})   // seleciona SHARE CONTEXT
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter}) // confirma
+	if m.mode != ModeNormal || m.activeAgentName() != "aichat-research" {
+		t.Fatalf("expected switched to aichat-research, mode=%v agent=%s", m.mode, m.activeAgentName())
+	}
+	sharedSessID := m.session.Meta.ID
+	if sharedSessID == origSessID {
+		t.Fatalf("expected new teleport session ID, still got %s", origSessID)
+	}
+	if !strings.Contains(m.pendingSharedContext, "Explique a arquitetura do marshell") {
+		t.Fatalf("expected pendingSharedContext populated, got %q", m.pendingSharedContext)
+	}
+
+	// Ao enviar o primeiro prompt ao novo agente, o contexto compartilhado é entregue ao CLI.
+	_, cmd := m.startAgentPrompt("aichat-research", "Continue daqui", "")
+	if cmd == nil {
+		t.Fatalf("expected agent cmd, errMsg=%q", m.errMsg)
+	}
+	// Aguarda conclusão do subprocesso sh.
+	waitDrain(m.agentCh, 3*time.Second)
+	m.Cleanup()
+	captured, err := os.ReadFile(capturedPromptFile)
+	if err != nil {
+		t.Fatalf("read captured prompt: %v", err)
+	}
+	if !strings.Contains(string(captured), "Contexto compartilhado") ||
+		!strings.Contains(string(captured), "Explique a arquitetura do marshell") ||
+		!strings.Contains(string(captured), "Continue daqui") {
+		t.Fatalf("expected shared context + user prompt sent to new agent, got:\n%s", string(captured))
+	}
+	if m.pendingSharedContext != "" {
+		t.Fatalf("expected pendingSharedContext consumed after first prompt, got %q", m.pendingSharedContext)
+	}
+
+	// 3. Trocar de volta para agy-research com OK ('o') cria novo teleport SEM herdar contexto.
+	m.executeCommand("/agent agy-research")
+	if m.mode != ModeConfirmAgentSwitch {
+		t.Fatalf("expected ModeConfirmAgentSwitch switching back aichat -> agy, got %v", m.mode)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'o'}})
+	if m.mode != ModeNormal || m.activeAgentName() != "agy-research" {
+		t.Fatalf("expected OK switch to agy-research, mode=%v agent=%s", m.mode, m.activeAgentName())
+	}
+	if m.session.Meta.ID == sharedSessID {
+		t.Fatalf("expected new teleport session ID on OK, still got %s", sharedSessID)
+	}
+	if m.pendingSharedContext != "" {
+		t.Fatalf("expected empty pendingSharedContext on OK, got %q", m.pendingSharedContext)
 	}
 }

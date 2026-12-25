@@ -88,7 +88,7 @@ Na primeira execução, o `marshell` cria `~/.marshell/config.toml` automaticame
 ```toml
 research_dir = "~/.marshell/docs"
 submit_key = "enter" # "enter" | "ctrl+s" | "ctrl+enter"
-default_agent = "research"
+default_agent = "agy-research"
 
 # ATENÇÃO (RISCO): ativa --dangerously-skip-permissions (yolo) para TODOS os agentes suportados
 # dangerously_skip_permissions = false
@@ -100,7 +100,7 @@ favorite_dirs = [
 ]
 
 [[agents]]
-name = "research"
+name = "agy-research"
 role = "research"
 mode = "stream"
 description = "Agente de pesquisa e planejamento em Markdown via agy (~/.marshell/docs)"
@@ -144,10 +144,11 @@ args = ["-s", "{{session_id}}", "--save-session", "{{prompt}}"]
 
 ## Fluxo de Trabalho Completo
 
-1. **Pesquisar e planejar em `~/.marshell/docs` (`research`):**
+1. **Pesquisar e planejar em `~/.marshell/docs` (`agy-research` / `aichat-research`):**
    - Pressione `Alt+w` para entrar no modo `AGENT`, pressione `i` (`INSERT - AGENT`) e envie seu prompt.
-   - O agente `research` roda em **segundo plano persistente** (`agy --input-format stream-json --output-format stream-json`), mantendo a mesma conversa/contexto ativa (indicada por `● research` na sub-página) para múltiplos turnos enquanto você navega entre outras abas ou executa comandos shell — sendo encerrado apenas ao fechar sua aba (`Ctrl+w`), rodar `:reset` ou sair com `Ctrl+c` total.
-   - Use `:view` (picker fuzzy) ou `:view plano-auth.md` para ler o `.md` paginado em uma sub-página.
+   - O agente `agy-research` roda em **segundo plano persistente** (`agy --input-format stream-json --output-format stream-json`), mantendo a mesma conversa/contexto ativa (indicada por `● agy-research` na sub-página) para múltiplos turnos enquanto você navega entre outras abas ou executa comandos shell — sendo encerrado apenas ao fechar sua aba (`Ctrl+w`), rodar `/reset` ou sair com `Ctrl+c` total.
+   - Ao trocar entre `agy-*` e `aichat-*` no meio de uma conversa (`Ctrl+a` ou `/agent`), o `marshell` avisa que o novo teleport não herdará o contexto automaticamente e oferece duas opções: **OK** (abre novo teleport limpo) ou **SHARE CONTEXT** (compartilha o contexto da conversa atual com o novo teleport).
+   - Use `/view` (picker fuzzy) ou `/view plano-auth.md` para ler o `.md` paginado em uma sub-página.
 2. **Selecionar o projeto alvo (Dir Y):**
    - Pressione `Ctrl+p` (ou `:dir`) para abrir o picker Telescope e trocar `work_dir` instantaneamente.
    - Se o agente de pesquisa sugerir `MARSHELL_SUGGEST_DIR: /caminho/do/projeto`, confirme com `y` ou recuse com `n`.

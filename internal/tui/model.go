@@ -31,6 +31,7 @@ const (
 	ModeCommand
 	ModeSearch
 	ModeConfirmDir
+	ModeConfirmAgentSwitch
 )
 
 func (m Mode) String() string {
@@ -43,7 +44,7 @@ func (m Mode) String() string {
 		return "COMMAND"
 	case ModeSearch:
 		return "SEARCH"
-	case ModeConfirmDir:
+	case ModeConfirmDir, ModeConfirmAgentSwitch:
 		return "CONFIRM"
 	default:
 		return "NORMAL"
@@ -146,9 +147,14 @@ type AppModel struct {
 	streamRendered   string
 	streamLastRender time.Time
 
-	// Estado auxiliar para pickers, integração de cwd, visibilidade do prompt e confirmação de work_dir
+	// Estado auxiliar para pickers, integração de cwd, visibilidade do prompt e confirmações
 	pendingDispatchAgent string
 	pendingWorkDir       string
+	pendingSwitchFrom    string
+	pendingSwitchAgent   string
+	pendingSwitchModel   string
+	pendingSwitchChoice  int // 0 = OK, 1 = SHARE CONTEXT
+	pendingSharedContext string
 	cwdFile              string
 	promptRevealed       bool
 
@@ -639,9 +645,12 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.handleCtrlC()
 		}
 
-		// Prompt explícito de confirmação de mudança de work_dir tem prioridade.
+		// Prompts explícitos de confirmação têm prioridade.
 		if m.mode == ModeConfirmDir {
 			return m.updateConfirmDir(msg)
+		}
+		if m.mode == ModeConfirmAgentSwitch {
+			return m.updateConfirmAgentSwitch(msg)
 		}
 
 		// Pickers fuzzy (Telescope) capturam teclado até Enter ou Esc.
@@ -1287,6 +1296,152 @@ func (m *AppModel) updateConfirmDir(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *AppModel) updateConfirmAgentSwitch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch strings.ToLower(msg.String()) {
+	case "esc":
+		m.pendingSwitchFrom = ""
+		m.pendingSwitchAgent = ""
+		m.pendingSwitchModel = ""
+		m.pendingSwitchChoice = 0
+		m.mode = ModeNormal
+		m.statusMsg = fmt.Sprintf("Troca de agente cancelada; mantido %s.", m.activeAgentName())
+		return m, nil
+	case "left", "right", "up", "down", "h", "l", "tab", "shift+tab":
+		m.pendingSwitchChoice = 1 - m.pendingSwitchChoice
+		return m, nil
+	case "o":
+		return m.completeAgentSwitch(false)
+	case "s":
+		return m.completeAgentSwitch(true)
+	case "enter":
+		return m.completeAgentSwitch(m.pendingSwitchChoice == 1)
+	}
+	return m, nil
+}
+
+func (m *AppModel) completeAgentSwitch(shareContext bool) (tea.Model, tea.Cmd) {
+	fromAgent := m.pendingSwitchFrom
+	targetAgent := m.pendingSwitchAgent
+	targetModel := m.pendingSwitchModel
+	m.pendingSwitchFrom = ""
+	m.pendingSwitchAgent = ""
+	m.pendingSwitchModel = ""
+	m.pendingSwitchChoice = 0
+	m.mode = ModeNormal
+
+	var sharedPacket string
+	prevTitle := ""
+	if shareContext {
+		sharedPacket = buildSharedContextPacket(m.session)
+		if m.session != nil {
+			prevTitle = m.session.Meta.DisplayTitle()
+		}
+	}
+
+	m.closeAllAgentProcs()
+	fresh, err := m.sessions.New(m.session.Meta.ResearchDir, m.session.Meta.WorkDir, targetAgent)
+	if err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	m.session = fresh
+	m.historyWidth = 0
+	m.pendingSharedContext = ""
+
+	if err := m.switchAgentWithModel(targetAgent, targetModel); err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+
+	if shareContext && sharedPacket != "" {
+		m.pendingSharedContext = sharedPacket
+		notice := fmt.Sprintf("Novo teleport aberto com `%s` (contexto compartilhado de `%s` / `%s`).", targetAgent, fromAgent, prevTitle)
+		_ = m.sessions.AppendMessage(m.session, session.Message{
+			Role:    session.RoleSystem,
+			Agent:   targetAgent,
+			Dir:     m.activeDir(),
+			Content: notice,
+		})
+		chatTab := m.ensureChatTab()
+		chatTab.Title = targetAgent
+		chatTab.AgentProcName = ""
+		chatTab.AutoScroll = true
+		m.historyWidth = 0
+		m.relayout()
+		m.refreshChatTab(false)
+		m.statusMsg = fmt.Sprintf("Novo teleport com %s criado (SHARE CONTEXT ativo).", targetAgent)
+		return m, nil
+	}
+
+	if chatTab, _ := m.findChatTab(); chatTab != nil {
+		chatTab.Title = targetAgent
+		chatTab.AgentProcName = ""
+		chatTab.AutoScroll = true
+		m.refreshChatTab(true)
+	}
+	m.relayout()
+	m.statusMsg = fmt.Sprintf("Novo teleport criado com %s (sem contexto herdado).", targetAgent)
+	return m, nil
+}
+
+func buildSharedContextPacket(s *session.Session) string {
+	if s == nil || len(s.Messages) == 0 {
+		return ""
+	}
+	var entries []string
+	for _, msg := range s.Messages {
+		role := msg.EffectiveRole()
+		if role != session.RoleUser && role != session.RoleAgent {
+			continue
+		}
+		label := "Usuário"
+		if role == session.RoleAgent {
+			label = fmt.Sprintf("Agente (%s)", msg.Agent)
+		}
+		body := strings.TrimSpace(msg.Content)
+		if body == "" {
+			continue
+		}
+		entries = append(entries, fmt.Sprintf("%s:\n%s", label, body))
+	}
+	if len(entries) == 0 {
+		return ""
+	}
+
+	const maxContextRunes = 12000
+	var header strings.Builder
+	if s.Meta.HasTitle() {
+		header.WriteString(fmt.Sprintf("Assunto: %s\n", s.Meta.DisplayTitle()))
+	}
+	header.WriteString(fmt.Sprintf("Sessão anterior: %s\n\n", s.Meta.ID))
+
+	// Mantém as mensagens mais recentes dentro do limite de tamanho seguro.
+	var selected []string
+	used := len([]rune(header.String()))
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := entries[i]
+		entryLen := len([]rune(entry)) + 2
+		if used+entryLen > maxContextRunes && len(selected) > 0 {
+			break
+		}
+		if used+entryLen > maxContextRunes {
+			entry = truncateRunes(entry, max(200, maxContextRunes-used))
+		}
+		selected = append(selected, entry)
+		used += len([]rune(entry)) + 2
+	}
+	// Reverte para ordem cronológica.
+	for i, j := 0, len(selected)-1; i < j; i, j = i+1, j-1 {
+		selected[i], selected[j] = selected[j], selected[i]
+	}
+	return header.String() + strings.Join(selected, "\n\n")
+}
+
+func formatPromptWithSharedContext(sharedContext, userPrompt string) string {
+	return fmt.Sprintf("[Contexto compartilhado da conversa anterior]\n%s\n[/Contexto compartilhado]\n\nNova mensagem do usuário:\n%s",
+		strings.TrimSpace(sharedContext), userPrompt)
+}
+
 func (m *AppModel) runSearch(q string) {
 	m.searchQuery = q
 	m.searchLines = FindMatchingLines(m.activeSearchContent(), q)
@@ -1357,14 +1512,7 @@ func (m *AppModel) executeCommand(raw string) (tea.Model, tea.Cmd) {
 		if cmd.AgentName == "" {
 			return m, m.openAgentPicker()
 		}
-		if cmd.AgentModel != "" {
-			if err := m.switchAgentWithModel(cmd.AgentName, cmd.AgentModel); err != nil {
-				m.errMsg = err.Error()
-				return m, nil
-			}
-			return m, nil
-		}
-		if err := m.switchAgent(cmd.AgentName); err != nil {
+		if err := m.requestSwitchAgent(cmd.AgentName, cmd.AgentModel); err != nil {
 			m.errMsg = err.Error()
 			return m, nil
 		}
@@ -1668,10 +1816,10 @@ func (m *AppModel) updatePicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case OverlayAgentPicker:
 		if agentName, modelID, hasModel := strings.Cut(item.Value, "\x00"); hasModel {
-			if err := m.switchAgentWithModel(agentName, modelID); err != nil {
+			if err := m.requestSwitchAgent(agentName, modelID); err != nil {
 				m.errMsg = err.Error()
 			}
-		} else if err := m.switchAgent(item.Value); err != nil {
+		} else if err := m.requestSwitchAgent(item.Value, ""); err != nil {
 			m.errMsg = err.Error()
 		}
 	case OverlayDispatchPicker:
@@ -1702,6 +1850,61 @@ func (m *AppModel) applyWorkDir(target string) error {
 	_ = m.sessions.SaveMeta(m.session)
 	m.persistCwdFile()
 	return nil
+}
+
+func agentProvider(ac *config.AgentConfig) string {
+	if ac == nil {
+		return ""
+	}
+	if isAgyAgent(ac) {
+		return "agy"
+	}
+	if isAichatAgent(ac) {
+		return "aichat"
+	}
+	return strings.ToLower(filepath.Base(strings.TrimSpace(ac.Command)))
+}
+
+func (m *AppModel) hasActiveConversation() bool {
+	if m.session != nil {
+		for _, msg := range m.session.Messages {
+			r := msg.EffectiveRole()
+			if r == session.RoleUser || r == session.RoleAgent {
+				return true
+			}
+		}
+	}
+	for _, tab := range m.tabs {
+		if tab.AgentProc != nil && tab.AgentProc.Alive() {
+			return true
+		}
+	}
+	return false
+}
+
+// requestSwitchAgent troca o agente ativo; ao alternar entre provedores distintos
+// (ex: agy <-> aichat) no meio de uma conversa, abre confirmação OK / SHARE CONTEXT.
+func (m *AppModel) requestSwitchAgent(name, model string) error {
+	targetCfg, ok := m.cfg.FindAgent(name)
+	if !ok {
+		return fmt.Errorf("agente %q não configurado", name)
+	}
+	curCfg := m.currentAgentConfig()
+	curProv := agentProvider(curCfg)
+	newProv := agentProvider(targetCfg)
+	if curCfg != nil && curProv != "" && newProv != "" && curProv != newProv && m.hasActiveConversation() {
+		m.pendingSwitchFrom = curCfg.Name
+		m.pendingSwitchAgent = targetCfg.Name
+		m.pendingSwitchModel = strings.TrimSpace(model)
+		m.pendingSwitchChoice = 0
+		m.mode = ModeConfirmAgentSwitch
+		m.statusMsg = fmt.Sprintf("Mudando %s → %s: novo teleport não herda contexto (OK ou SHARE CONTEXT).", curCfg.Name, targetCfg.Name)
+		return nil
+	}
+	if strings.TrimSpace(model) != "" {
+		return m.switchAgentWithModel(name, model)
+	}
+	return m.switchAgent(name)
 }
 
 func (m *AppModel) switchAgent(name string) error {
@@ -1828,8 +2031,14 @@ func (m *AppModel) startAgentPrompt(agentName, prompt, specFile string) (tea.Mod
 		return m, nil
 	}
 
+	effectivePrompt := prompt
+	if specFile == "" && m.pendingSharedContext != "" {
+		effectivePrompt = formatPromptWithSharedContext(m.pendingSharedContext, prompt)
+		m.pendingSharedContext = ""
+	}
+
 	req := agent.RunRequest{
-		Prompt:      prompt,
+		Prompt:      effectivePrompt,
 		Dir:         runDir,
 		ResearchDir: m.session.Meta.ResearchDir,
 		WorkDir:     m.session.Meta.WorkDir,
@@ -1876,7 +2085,7 @@ func (m *AppModel) startAgentPrompt(agentName, prompt, specFile string) (tea.Mod
 	if specFile == "" && runner.SupportsPersistent() {
 		chatTab := m.ensureChatTab()
 		if chatTab.AgentProc != nil && chatTab.AgentProc.Alive() && chatTab.AgentProcName == agentName {
-			if err := chatTab.AgentProc.SendPrompt(prompt); err == nil {
+			if err := chatTab.AgentProc.SendPrompt(effectivePrompt); err == nil {
 				chatTab.AgentBusy = true
 				m.agentRunning = true
 				m.agentTarget = agentName
@@ -1911,7 +2120,7 @@ func (m *AppModel) startAgentPrompt(agentName, prompt, specFile string) (tea.Mod
 			m.errMsg = err.Error()
 			return m, nil
 		}
-		if err := proc.SendPrompt(prompt); err != nil {
+		if err := proc.SendPrompt(effectivePrompt); err != nil {
 			proc.Close()
 			_ = m.sessions.AppendMessage(m.session, session.Message{
 				Role:    session.RoleSystem,
@@ -2241,6 +2450,7 @@ func (m *AppModel) handleReset() (tea.Model, tea.Cmd) {
 	// o JSONL anterior em vez de tocar em pastas globais como ~/.gemini ou ~/.marshell.
 	if isAgyAgent(ac) || isAichatAgent(ac) {
 		m.closeAllAgentProcs()
+		m.pendingSharedContext = ""
 		oldID := m.session.Meta.ID
 		archived, fresh, err := m.sessions.RotateSession(m.session)
 		if err != nil {
@@ -2299,6 +2509,7 @@ func (m *AppModel) handleSessionCommand(cmd Command) (tea.Model, tea.Cmd) {
 	switch cmd.SessionAction {
 	case "new":
 		m.closeAllAgentProcs()
+		m.pendingSharedContext = ""
 		s, err := m.sessions.NewNamed(cmd.SessionName, m.session.Meta.ResearchDir, m.session.Meta.WorkDir, m.activeAgentName())
 		if err != nil {
 			m.errMsg = err.Error()
@@ -2344,6 +2555,7 @@ func (m *AppModel) loadSessionByID(id string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.closeAllAgentProcs()
+	m.pendingSharedContext = ""
 	m.session = s
 	m.promptRevealed = len(s.Messages) > 0
 	if s.Meta.WorkDir != "" {
@@ -2519,6 +2731,12 @@ func (m *AppModel) View() string {
 	statusLine := m.renderStatusLine()
 	bottomBar := m.renderBottomBar()
 
+	if m.mode == ModeConfirmAgentSwitch {
+		modal := m.renderAgentSwitchModal()
+		centered := lipgloss.Place(m.width, max(3, m.height-2), lipgloss.Center, lipgloss.Center, modal)
+		return lipgloss.JoinVertical(lipgloss.Left, centered, statusLine, bottomBar)
+	}
+
 	if m.isPickerOverlay() {
 		pickerView := m.picker.View(m.width, max(8, m.height-2), m.styles)
 		centered := lipgloss.Place(m.width, max(3, m.height-2), lipgloss.Center, lipgloss.Center, pickerView)
@@ -2575,7 +2793,7 @@ func (m *AppModel) renderStatusLine() string {
 		modeStyle = m.styles.ModeCommand
 	case ModeSearch:
 		modeStyle = m.styles.ModeSearch
-	case ModeConfirmDir:
+	case ModeConfirmDir, ModeConfirmAgentSwitch:
 		modeStyle = m.styles.ModeConfirm
 	default:
 		modeLabel = fmt.Sprintf("NORMAL - %s", m.inputTarget.String())
@@ -2674,10 +2892,52 @@ func compactPath(p string, maxLen int) string {
 	return "…" + tail
 }
 
+func (m *AppModel) renderAgentSwitchModal() string {
+	innerW := min(74, max(36, m.width-8))
+	fromProv := agentProvider(m.currentAgentConfig())
+	targetCfg, _ := m.cfg.FindAgent(m.pendingSwitchAgent)
+	toProv := agentProvider(targetCfg)
+
+	targetLabel := m.pendingSwitchAgent
+	if m.pendingSwitchModel != "" {
+		targetLabel += " (" + m.pendingSwitchModel + ")"
+	}
+	header := m.styles.OverlayHeader.Width(innerW).Render(
+		truncateRunes(fmt.Sprintf("Troca de agente: %s → %s", m.pendingSwitchFrom, targetLabel), innerW-2),
+	)
+	msg := lipgloss.NewStyle().Width(innerW).Render(fmt.Sprintf(
+		"\nVocê está mudando de provedor (%s → %s) no meio da conversa.\nO novo teleport não vai herdar o contexto automaticamente.\n",
+		fromProv, toProv,
+	))
+
+	okStyle := m.styles.PickerItem
+	shareStyle := m.styles.PickerItem
+	okPrefix := "  "
+	sharePrefix := "  "
+	if m.pendingSwitchChoice == 0 {
+		okStyle = m.styles.PickerSelected
+		okPrefix = "▸ "
+	} else {
+		shareStyle = m.styles.PickerSelected
+		sharePrefix = "▸ "
+	}
+
+	optOK := okStyle.Width(innerW).Render(okPrefix + "[ OK ]  Cria novo teleport sem herdar contexto")
+	optShare := shareStyle.Width(innerW).Render(sharePrefix + "[ SHARE CONTEXT ]  Compartilha contexto e abre novo teleport")
+	footer := m.styles.Dim.Render("\n←/→ ou Tab alterna • Enter confirma • o=OK • s=SHARE CONTEXT • Esc cancela")
+
+	body := lipgloss.JoinVertical(lipgloss.Left, header, msg, optOK, optShare, footer)
+	return m.styles.OverlayBorder.Width(innerW + 2).Render(body)
+}
+
 func (m *AppModel) renderBottomBar() string {
 	maxText := max(10, m.width-2)
 	if m.mode == ModeConfirmDir {
 		prompt := fmt.Sprintf("Mudar work_dir para %s? [y/n]", m.pendingWorkDir)
+		return m.styles.ConfirmBar.Width(m.width).MaxHeight(1).Render(truncateRunes(prompt, maxText))
+	}
+	if m.mode == ModeConfirmAgentSwitch {
+		prompt := fmt.Sprintf("Trocar %s → %s? [OK (o)] | [SHARE CONTEXT (s)] | Esc cancela", m.pendingSwitchFrom, m.pendingSwitchAgent)
 		return m.styles.ConfirmBar.Width(m.width).MaxHeight(1).Render(truncateRunes(prompt, maxText))
 	}
 	if m.mode == ModeCommand || m.mode == ModeSearch {

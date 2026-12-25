@@ -19,8 +19,8 @@ func TestLoadAndDefaults(t *testing.T) {
 		t.Fatalf("Load failed: %v", err)
 	}
 
-	if cfg.DefaultAgent != "research" {
-		t.Fatalf("expected default_agent=research, got %q", cfg.DefaultAgent)
+	if cfg.DefaultAgent != "agy-research" {
+		t.Fatalf("expected default_agent=agy-research, got %q", cfg.DefaultAgent)
 	}
 	if cfg.SubmitKey != "enter" {
 		t.Fatalf("expected submit_key=enter, got %q", cfg.SubmitKey)
@@ -41,9 +41,9 @@ func TestLoadAndDefaults(t *testing.T) {
 		t.Fatalf("expected 4 default agents (agy + aichat), got %d", len(cfg.Agents))
 	}
 
-	res, ok := cfg.FindAgent("research")
+	res, ok := cfg.FindAgent("agy-research")
 	if !ok || res.Command != "agy" || res.Role != RoleResearch || res.Mode != ModeStream {
-		t.Fatalf("unexpected research agent: %+v (ok=%v)", res, ok)
+		t.Fatalf("unexpected agy-research agent: %+v (ok=%v)", res, ok)
 	}
 
 	code, ok := cfg.FindAgent("agy-code")

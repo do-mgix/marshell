@@ -9,7 +9,7 @@ research_dir = "~/.marshell/docs"
 submit_key = "enter"
 
 # Agente padrão ao iniciar (opcional; se vazio, usa o primeiro agente configurado)
-default_agent = "research"
+default_agent = "agy-research"
 
 # ATENÇÃO (RISCO): ativa --dangerously-skip-permissions (yolo) para TODOS os agentes suportados (agy/claude).
 # Use apenas se aceitar aprovação automática de todas as ações/ferramentas sem confirmação.
@@ -37,7 +37,7 @@ favorite_dirs = [
 #   context_path                 -> caminho opcional para agentes não-agy/aichat
 
 [[agents]]
-name = "research"
+name = "agy-research"
 role = "research"
 mode = "stream"
 description = "Agente de pesquisa e planejamento em Markdown via agy (~/.marshell/docs)"

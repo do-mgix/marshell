@@ -23,7 +23,7 @@ const (
 const ExampleConfigTOML = `# Configuração do marshell (~/.marshell/config.toml)
 research_dir = "~/.marshell/docs"
 submit_key = "enter"
-default_agent = "research"
+default_agent = "agy-research"
 
 # ATENÇÃO (RISCO): ativa --dangerously-skip-permissions (yolo) para TODOS os agentes suportados.
 # dangerously_skip_permissions = false
@@ -35,7 +35,7 @@ favorite_dirs = [
 ]
 
 [[agents]]
-name = "research"
+name = "agy-research"
 role = "research"
 mode = "stream"
 description = "Agente de pesquisa e planejamento em Markdown via agy (~/.marshell/docs)"
