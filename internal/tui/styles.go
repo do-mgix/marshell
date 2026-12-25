@@ -16,6 +16,7 @@ type Styles struct {
 	AgentCode      lipgloss.Style
 	DirBadge       lipgloss.Style
 	SessionBadge   lipgloss.Style
+	VistaBadge     lipgloss.Style
 	PageBadge      lipgloss.Style
 	StreamingBadge lipgloss.Style
 	PromptBox      lipgloss.Style
@@ -95,6 +96,11 @@ func DefaultStyles() Styles {
 		SessionBadge: lipgloss.NewStyle().
 			Background(lipgloss.Color("236")).
 			Foreground(lipgloss.Color("180")).
+			Padding(0, 1),
+		VistaBadge: lipgloss.NewStyle().
+			Bold(true).
+			Background(lipgloss.Color("236")).
+			Foreground(lipgloss.Color("111")).
 			Padding(0, 1),
 		PageBadge: lipgloss.NewStyle().
 			Bold(true).

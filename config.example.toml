@@ -16,6 +16,14 @@ default_agent = "agy-research"
 # dangerously_skip_permissions = false
 # yolo = false
 
+# Renderizador TrueType/TrueColor e player animado `vista` (fallback automático para glamour/texto puro se ausente/falhar)
+# Deixe static_args = [] para usar os padrões do vista (fonte TrueType Arial + tema azul/amarelo)
+[vista]
+enabled = true
+binary = "vista"
+static_args = []
+play_args = ["--anim", "typewriter", "--fps", "30"]
+
 # Diretórios favoritos exibidos no picker Telescope (/dir ou Ctrl+p)
 favorite_dirs = [
   "~/.marshell/docs",

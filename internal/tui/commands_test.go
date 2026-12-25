@@ -160,6 +160,30 @@ func TestParseCommandValid(t *testing.T) {
 			},
 		},
 		{
+			input: "/vista",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdVista || cmd.FilePath != "" || cmd.VistaToggle {
+					t.Fatalf("unexpected /vista cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: ":vista toggle",
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdVista || !cmd.VistaToggle {
+					t.Fatalf("unexpected :vista toggle cmd: %+v", cmd)
+				}
+			},
+		},
+		{
+			input: `/vista "docs/plano v1.md"`,
+			check: func(t *testing.T, cmd Command) {
+				if cmd.Kind != CmdVista || cmd.FilePath != "docs/plano v1.md" || cmd.VistaToggle {
+					t.Fatalf("unexpected /vista file cmd: %+v", cmd)
+				}
+			},
+		},
+		{
 			input: "/q",
 			check: func(t *testing.T, cmd Command) {
 				if cmd.Kind != CmdQuit {
@@ -199,6 +223,7 @@ func TestParseCommandErrors(t *testing.T) {
 		"/session title",
 		"/session foo",
 		"/reset extra",
+		"/vista a b",
 		"/agent a b c",
 		`/dir "unterminated`,
 		"/desconhecido",
@@ -245,5 +270,11 @@ func TestCompleteCommand(t *testing.T) {
 	sl := CompleteCommand("session load auth", ctx)
 	if len(sl) != 1 || sl[0].Insert != "session load sess-01" {
 		t.Fatalf("unexpected completions for 'session load auth': %+v", sl)
+	}
+
+	// Argumento de /vista (sugere toggle e arquivos .md).
+	vs := CompleteCommand("vista tog", ctx)
+	if len(vs) != 1 || vs[0].Insert != "vista toggle" {
+		t.Fatalf("unexpected completions for 'vista tog': %+v", vs)
 	}
 }

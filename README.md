@@ -94,6 +94,13 @@ default_agent = "agy-research"
 # dangerously_skip_permissions = false
 # yolo = false
 
+[vista]
+enabled = true
+binary = "vista"
+# Vazio por padrão para usar o novo estilo nativo do vista (fonte TrueType Arial + tema azul/amarelo).
+static_args = []
+play_args = ["--anim", "typewriter", "--fps", "30"]
+
 favorite_dirs = [
   "~/.marshell/docs",
   "~/marshell",
@@ -158,7 +165,7 @@ args = ["-s", "{{session_id}}", "--save-session", "{{prompt}}"]
 4. **Executar comandos shell ou servidores diretamente em `INSERT - CMD`:**
    - Pressione `i` no modo `[NORMAL - CMD]` para entrar em `[INSERT - CMD]` e digite comandos diretamente (`git status`, `go test ./...`, `cd ~/projeto`, `npm run dev`), usando `↑`/`↓` para navegar no histórico real do terminal.
    - Use `Alt+w` (em `NORMAL` ou `INSERT`) para alternar entre **`CMD`** (comandos shell) e **`AGENT`** (prompts para subagentes).
-   - Cada comando abre uma sub-página persistente (`1/1 - [cmd]`) que permanece ativa no modo `NORMAL` com saída em **texto puro** e páginas crescendo em tempo real (`Página X/Y`).
+   - Cada comando abre uma sub-página persistente (`1/1 - [cmd]`) que salva **todo o output no buffer completo** e renderiza com **lazy loading** via **`vista --static --height <H>`**: apenas o limite da Página 1 é renderizado (travando o terminal sem descer nem continuar renderizando páginas seguintes), e as demais páginas (`Página 1/N`) são carregadas sob demanda ao navegar com `←`/`→` ou `j`/`l` (`Space`/`Esc` conclui o `typewriter`; `/vista toggle` alterna para texto puro/`glamour`).
    - Navegue entre sub-páginas com `Alt+1`..`Alt+9`, abra uma tela vazia com `Ctrl+t` e feche a sub-página atual com `Ctrl+w`.
 5. **Resetar contexto de forma segura (`:reset`):**
    - Com agentes `agy`, `:reset` **nunca apaga pastas globais como `~/.gemini` ou `~/.marshell`**: ele arquiva o JSONL atual em `~/.marshell/sessions/archive/` e rotaciona para um novo `session_id` limpo, sem chamar nenhum LLM.
@@ -177,9 +184,9 @@ Exibida na barra inferior em qualquer modo (incluindo o modo `CMD`/`AGENT`, a su
 ### Modo `NORMAL` (estilo Vim)
 | Tecla | Ação |
 | --- | --- |
-| `j` / `k` | Rola 1 linha para baixo / cima |
+| `←` / `→` ou `j` / `l` | Página anterior / próxima página (re-renderiza o `vista` + `typewriter` a cada página; também `PgUp`/`PgDn`/`Ctrl+b`) |
+| `↑` / `↓` ou `k` | Rola 1 linha para cima / baixo |
 | `Ctrl+d` / `Ctrl+u` | Meia página para baixo / cima |
-| `PgDn` / `PgUp` ou `Ctrl+b` | Página inteira para baixo / cima |
 | `g` / `G` | Início / fim do buffer (retoma auto-scroll no streaming/logs) |
 | `Ctrl+f` e `n` / `N` | Busca no buffer e navegação entre ocorrências |
 | `Alt+w` | Cicla entre modo `CMD` (`NORMAL/INSERT - CMD`) e `AGENT` (`NORMAL/INSERT - AGENT`) |
@@ -200,7 +207,9 @@ Exibida na barra inferior em qualquer modo (incluindo o modo `CMD`/`AGENT`, a su
 - `/dir [caminho]` — Troca `work_dir` (sem argumentos abre picker Telescope com favoritos, histórico recente e subdiretórios).
 - `/agent [nome] [modelo]` — Alterna o agente/modelo ativo (sem argumentos ou via `Ctrl+a` abre picker fuzzy com todos os modelos de `agy` e `aichat`).
 - `/dispatch <agente> [arquivo.md]` — Despacha um `.md` de `~/.marshell/docs` para um subagente rodando no `work_dir`.
-- `/view [arquivo.md]` (ou `/open`) — Abre um `.md` em uma sub-página com renderização Glamour.
+- `/view [arquivo.md]` (ou `/open`) — Abre um `.md` em uma sub-página (renderizado com `vista --static` quando habilitado, com fallback automático para Glamour).
+- `/vista [caminho/arquivo]` — Abre o arquivo (ou, sem argumentos, o output da aba shell ativa, do `.md` aberto, da última resposta do agente ou picker dos `.md`) no player animado `vista --play --anim typewriter` via `tea.ExecProcess` (sai com `Ctrl+C`).
+- `/vista toggle` — Alterna em tempo real entre `vista --static` e `glamour`/texto puro em todas as saídas do viewport da sessão atual.
 - `/reset` — Rotaciona o `session_id` e arquiva o JSONL anterior (no `agy`) ou limpa/arquiva `context_path` (em outros agentes), sem chamar LLM.
 - `/session` / `/session list` — Abre picker fuzzy de sessões persistidas exibindo o título resumido (atalho `Ctrl+s`).
 - `/session new [nome]` — Cria e ativa uma nova sessão JSONL em `~/.marshell/sessions/`. Quando criada sem nome, o título é gerado automaticamente como um resumo do prompt inicial.

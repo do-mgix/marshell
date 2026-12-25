@@ -12,6 +12,7 @@ import (
 
 	"marshell/internal/agent"
 	"marshell/internal/config"
+	"marshell/internal/renderer"
 	"marshell/internal/session"
 	"marshell/internal/shell"
 
@@ -75,6 +76,7 @@ const (
 	OverlayAgentPicker
 	OverlayDispatchPicker
 	OverlayViewPicker
+	OverlayVistaPicker
 	OverlaySessionPicker
 )
 
@@ -100,7 +102,24 @@ type interactiveDoneMsg struct {
 	err       error
 }
 
-const streamRenderInterval = 150 * time.Millisecond
+type vistaPlayDoneMsg struct {
+	label string
+	err   error
+}
+
+type vistaResizeDebounceMsg struct {
+	seq int
+}
+
+type vistaTypewriterTickMsg time.Time
+
+const (
+	streamRenderInterval        = 150 * time.Millisecond
+	shellVistaRenderInterval    = 300 * time.Millisecond
+	vistaResizeDebounceInterval = 180 * time.Millisecond
+	vistaTypewriterFPS          = 30
+	vistaTypewriterDefaultSpeed = 180.0 // chars visíveis por segundo no viewport inline
+)
 
 type AppModel struct {
 	cfg        *config.Config
@@ -125,14 +144,28 @@ type AppModel struct {
 	picker   PickerModel
 	spin     spinner.Model
 	md       *MarkdownRenderer
+	vista                 *renderer.VistaRenderer
+	vistaActiveLastRender bool
+	vistaLastErr          string
 
-	width  int
-	height int
-	ready  bool
+	// Animação typewriter inline sobre frames já renderizados pelo vista --static
+	twActive     bool
+	twTabID      int
+	twFullText   string
+	twBaseReveal int
+	twTotal      int
+	twStart      time.Time
+	twSpeed      float64
+
+	width     int
+	height    int
+	ready     bool
+	resizeSeq int
 
 	// Cache de renderização do histórico da conversa (TabChat)
 	renderedHistory string
 	historyWidth    int
+	historyHeight   int
 	shellRunID      int
 
 	// Estado de streaming do subagente
@@ -264,8 +297,10 @@ func NewAppModel(cfg *config.Config, startWorkDir string) (*AppModel, error) {
 		promptIn:      ta,
 		cmdIn:         ci,
 		picker:        NewPickerModel(),
-		spin:          sp,
-		md:            NewMarkdownRenderer(78),
+		spin:             sp,
+		md:               NewMarkdownRenderer(78),
+		vista:            renderer.NewVistaRenderer(cfg.Vista),
+		twSpeed:          vistaTypewriterDefaultSpeed,
 		shellHistPath:    shell.ResolveHistoryPath(),
 		shellHistIdx:     -1,
 		promptHistIdx:    -1,
@@ -535,18 +570,40 @@ func (m *AppModel) openDocTab(path, title, rawMD string) *Tab {
 	return tab
 }
 
-func (m *AppModel) renderDocTab(tab *Tab, resetTop bool) {
+func (m *AppModel) renderDocTab(tab *Tab, resetTop bool) bool {
 	if tab == nil || tab.Kind != TabDoc {
-		return
+		return false
 	}
-	mdWidth := max(20, m.width-2)
-	m.md.SetWidth(mdWidth)
+	if resetTop {
+		tab.VistaPageIdx = 0
+		tab.VistaRenderedPage = -1
+		tab.VistaRenderedSrc = ""
+	}
+	renderWidth := max(20, m.width)
+	renderHeight := max(3, tab.Viewport.Height)
+	if m.vista != nil && m.vista.Enabled() && strings.TrimSpace(tab.DocRawMD) != "" {
+		pages := renderer.PaginateMarkdownBuffer(tab.DocRawMD, renderWidth, renderHeight, m.vista.StaticArgs())
+		if len(pages) > 0 {
+			usedVista, didRender := m.syncVistaLazyBuffer(tab, pages, true)
+			if usedVista {
+				return didRender
+			}
+		}
+	}
+
+	tab.clearVistaLazy()
+	m.vistaActiveLastRender = false
+	savedOffset := tab.Viewport.YOffset
+	m.md.SetWidth(max(20, renderWidth-2))
 	rendered := m.md.Render(tab.DocRawMD)
 	tab.RawContent = rendered
 	tab.Viewport.SetContent(rendered)
 	if resetTop {
 		tab.Viewport.GotoTop()
+	} else {
+		tab.Viewport.SetYOffset(savedOffset)
 	}
+	return false
 }
 
 func (m *AppModel) openEmptyTab() {
@@ -613,10 +670,40 @@ func (m *AppModel) persistCwdFile() {
 func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
+		wasReady := m.ready
+		sizeChanged := m.width != msg.Width || m.height != msg.Height
 		m.width = msg.Width
 		m.height = msg.Height
 		m.ready = true
+		if wasReady && sizeChanged && m.vista != nil && m.vista.Enabled() {
+			m.resizeLayoutOnly()
+			m.resizeSeq++
+			seq := m.resizeSeq
+			return m, tea.Tick(vistaResizeDebounceInterval, func(time.Time) tea.Msg {
+				return vistaResizeDebounceMsg{seq: seq}
+			})
+		}
 		m.relayout()
+		return m, nil
+
+	case vistaResizeDebounceMsg:
+		if msg.seq != m.resizeSeq {
+			return m, nil
+		}
+		m.finishTypewriter()
+		m.relayout()
+		return m, nil
+
+	case vistaTypewriterTickMsg:
+		return m, m.handleTypewriterTick(time.Time(msg))
+
+	case vistaPlayDoneMsg:
+		if msg.err != nil {
+			m.errMsg = fmt.Sprintf("vista --play falhou: %v", msg.err)
+		} else {
+			m.errMsg = ""
+			m.statusMsg = fmt.Sprintf("Retornou do vista (%s).", msg.label)
+		}
 		return m, nil
 
 	case shellChunkMsg:
@@ -680,7 +767,7 @@ func (m *AppModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *AppModel) isPickerOverlay() bool {
 	switch m.overlay {
-	case OverlayDirPicker, OverlayAgentPicker, OverlayDispatchPicker, OverlayViewPicker, OverlaySessionPicker:
+	case OverlayDirPicker, OverlayAgentPicker, OverlayDispatchPicker, OverlayViewPicker, OverlayVistaPicker, OverlaySessionPicker:
 		return true
 	default:
 		return false
@@ -739,27 +826,40 @@ func (m *AppModel) viewportHeightFor(tab *Tab) int {
 	return max(3, m.height-reserved)
 }
 
+func (m *AppModel) resizeLayoutOnly() {
+	if m.width <= 0 || m.height <= 0 {
+		return
+	}
+	for _, tab := range m.tabs {
+		tab.Viewport.Width = m.width
+		tab.Viewport.Height = m.viewportHeightFor(tab)
+	}
+	m.promptIn.SetWidth(max(10, m.width-4))
+	m.cmdIn.Width = max(10, m.width-4)
+}
+
 func (m *AppModel) relayout() {
 	if m.width <= 0 || m.height <= 0 {
 		return
 	}
 
-	for _, tab := range m.tabs {
-		tab.Viewport.Width = m.width
-		tab.Viewport.Height = m.viewportHeightFor(tab)
-	}
+	m.resizeLayoutOnly()
 
-	m.promptIn.SetWidth(max(10, m.width-4))
-	m.cmdIn.Width = max(10, m.width-4)
-
-	mdWidth := max(20, m.width-2)
-	if m.historyWidth != mdWidth {
-		m.md.SetWidth(mdWidth)
-		m.historyWidth = 0 // força re-render do cache na nova largura
+	renderWidth := max(20, m.width)
+	renderHeight := max(3, m.height)
+	if m.historyWidth != renderWidth || m.historyHeight != renderHeight {
+		m.md.SetWidth(max(20, m.width-2))
+		m.historyWidth = 0 // força re-render do cache na nova geometria
+		m.historyHeight = renderHeight
 		m.refreshChatTab(false)
 		for _, tab := range m.tabs {
-			if tab.Kind == TabDoc {
+			switch tab.Kind {
+			case TabDoc:
 				m.renderDocTab(tab, false)
+			case TabShell:
+				if tab.ShellBuf.Len() > 0 {
+					m.renderShellTab(tab, true, true)
+				}
 			}
 		}
 	}
@@ -770,7 +870,24 @@ func (m *AppModel) activeViewport() *viewport.Model {
 }
 
 func (m *AppModel) activeSearchContent() string {
-	return m.currentTab().RawContent
+	tab := m.currentTab()
+	if m.vista != nil && m.vista.Enabled() {
+		switch tab.Kind {
+		case TabShell:
+			if tab.ShellBuf.Len() > 0 {
+				return tab.ShellBuf.String()
+			}
+		case TabDoc:
+			if tab.DocRawMD != "" {
+				return tab.DocRawMD
+			}
+		case TabChat:
+			if raw := m.buildConversationMarkdown(); raw != "" {
+				return raw
+			}
+		}
+	}
+	return tab.RawContent
 }
 
 func (m *AppModel) syncActiveAutoScroll() {
@@ -779,31 +896,44 @@ func (m *AppModel) syncActiveAutoScroll() {
 }
 
 func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	vp := m.activeViewport()
+	tab := m.currentTab()
+	vp := &tab.Viewport
 
 	switch msg.String() {
-	case "j", "down":
-		vp.LineDown(1)
-		m.syncActiveAutoScroll()
+	case "down":
+		if !tab.VistaLazyActive {
+			vp.LineDown(1)
+			m.syncActiveAutoScroll()
+		}
 	case "k", "up":
-		vp.LineUp(1)
-		m.syncActiveAutoScroll()
+		if !tab.VistaLazyActive {
+			vp.LineUp(1)
+			m.syncActiveAutoScroll()
+		}
+	case "left", "j", "ctrl+b", "pgup":
+		return m, m.turnPage(-1)
+	case "right", "l", "pgdown":
+		return m, m.turnPage(1)
 	case "ctrl+d":
-		vp.HalfPageDown()
-		m.syncActiveAutoScroll()
+		if !tab.VistaLazyActive {
+			vp.HalfPageDown()
+			m.syncActiveAutoScroll()
+		}
 	case "ctrl+u":
-		vp.HalfPageUp()
-		m.syncActiveAutoScroll()
-	case "pgdown":
-		vp.PageDown()
-		m.syncActiveAutoScroll()
-	case "ctrl+b", "pgup":
-		vp.PageUp()
-		m.syncActiveAutoScroll()
+		if !tab.VistaLazyActive {
+			vp.HalfPageUp()
+			m.syncActiveAutoScroll()
+		}
 	case "g":
+		if tab.VistaLazyActive {
+			return m, m.jumpToVistaPage(tab, 0)
+		}
 		vp.GotoTop()
 		m.syncActiveAutoScroll()
 	case "G":
+		if tab.VistaLazyActive && len(tab.VistaPages) > 0 {
+			return m, m.jumpToVistaPage(tab, len(tab.VistaPages)-1)
+		}
 		vp.GotoBottom()
 		m.syncActiveAutoScroll()
 	case "n":
@@ -828,7 +958,17 @@ func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.relayout()
 		m.promptIn.Focus()
 		return m, textarea.Blink
-	case "/":
+	case " ":
+		if m.twActive {
+			m.finishTypewriter()
+			return m, nil
+		}
+	case "esc":
+		m.errMsg = ""
+		if m.twActive {
+			m.finishTypewriter()
+		}
+	case "/", ":":
 		m.mode = ModeCommand
 		m.errMsg = ""
 		m.shellHistCache, _ = shell.LoadHistory(m.shellHistPath)
@@ -848,10 +988,9 @@ func (m *AppModel) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.openEmptyTab()
 		return m, nil
 	case "ctrl+w":
+		m.finishTypewriter()
 		m.closeCurrentTab()
 		return m, nil
-	case "esc":
-		m.errMsg = ""
 	default:
 		if isToggleTargetKey(msg) {
 			m.toggleInputTarget()
@@ -1135,12 +1274,23 @@ func (m *AppModel) buildCompletionContext() CompletionContext {
 		ctx.Agents = append(ctx.Agents, a.Name)
 		ctx.AgentDescs[a.Name] = fmt.Sprintf("%s/%s — %s", a.Role, a.Mode, a.Description)
 	}
-	for _, f := range collectMarkdownFiles(m.session.Meta.ResearchDir, false) {
-		rel, err := filepath.Rel(m.session.Meta.ResearchDir, f)
-		if err != nil {
-			rel = filepath.Base(f)
+	seenMD := make(map[string]struct{})
+	addMDs := func(root string) {
+		for _, f := range collectMarkdownFiles(root, false) {
+			rel, err := filepath.Rel(root, f)
+			if err != nil {
+				rel = filepath.Base(f)
+			}
+			if _, dup := seenMD[rel]; dup {
+				continue
+			}
+			seenMD[rel] = struct{}{}
+			ctx.MarkdownFiles = append(ctx.MarkdownFiles, rel)
 		}
-		ctx.MarkdownFiles = append(ctx.MarkdownFiles, rel)
+	}
+	if m.session != nil {
+		addMDs(m.session.Meta.WorkDir)
+		addMDs(m.session.Meta.ResearchDir)
 	}
 	if metas, err := m.sessions.List(); err == nil {
 		for _, meta := range metas {
@@ -1460,6 +1610,22 @@ func (m *AppModel) jumpSearch(delta int) {
 		return
 	}
 	m.searchIdx = (m.searchIdx + delta + len(m.searchLines)) % len(m.searchLines)
+	tab := m.currentTab()
+	if tab.VistaLazyActive && len(tab.VistaPages) > 0 {
+		q := strings.ToLower(m.searchQuery)
+		var matchingPages []int
+		for idx, pageSrc := range tab.VistaPages {
+			if strings.Contains(strings.ToLower(pageSrc), q) {
+				matchingPages = append(matchingPages, idx)
+			}
+		}
+		if len(matchingPages) > 0 {
+			targetPage := matchingPages[m.searchIdx%len(matchingPages)]
+			_ = m.jumpToVistaPage(tab, targetPage)
+		}
+		m.statusMsg = fmt.Sprintf("Busca %q: %d/%d", m.searchQuery, m.searchIdx+1, len(m.searchLines))
+		return
+	}
 	vp := m.activeViewport()
 	vp.SetYOffset(m.searchLines[m.searchIdx])
 	m.syncActiveAutoScroll()
@@ -1481,8 +1647,11 @@ func (m *AppModel) executeCommand(raw string) (tea.Model, tea.Cmd) {
 
 	case CmdHelp:
 		m.overlay = OverlayNone
-		m.openDocTab("[ajuda]", "help", m.helpMarkdown())
+		tab := m.openDocTab("[ajuda]", "help", m.helpMarkdown())
 		m.statusMsg = "Ajuda exibida (Ctrl+w fecha)."
+		if m.vistaActiveLastRender {
+			return m, m.startTypewriter(tab, tab.RawContent, 0)
+		}
 		return m, nil
 
 	case CmdShell:
@@ -1529,6 +1698,9 @@ func (m *AppModel) executeCommand(raw string) (tea.Model, tea.Cmd) {
 			return m, m.openMarkdownPicker(OverlayViewPicker, "Visualizar arquivo .md (~/.marshell/docs)")
 		}
 		return m.openMarkdownView(cmd.FilePath)
+
+	case CmdVista:
+		return m.handleVistaCommand(cmd)
 
 	case CmdReset:
 		return m.handleReset()
@@ -1579,18 +1751,20 @@ func (m *AppModel) startShellCommand(command string) (tea.Model, tea.Cmd) {
 	tab.ShellCmd = command
 	tab.ShellDir = dir
 	tab.ShellBuf.Reset()
+	tab.clearVistaLazy()
 	tab.ShellRunning = true
 	tab.ShellRunID = runID
 	tab.ShellCh = ch
 	tab.ShellCancel = cancel
 	tab.ShellExitInfo = "executando..."
-	tab.AutoScroll = true
+	tab.ShellLastVistaRender = time.Time{}
+	tab.AutoScroll = m.vista == nil || !m.vista.Enabled()
 	tab.RawContent = ""
 	tab.Viewport.SetContent("(executando...)")
 	tab.Viewport.GotoTop()
 
 	m.relayout()
-	m.statusMsg = fmt.Sprintf("Executando :! %s em %s (Ctrl+c cancela, Ctrl+w fecha)", command, shortenHome(dir))
+	m.statusMsg = fmt.Sprintf("Executando %s em %s (Ctrl+c cancela, Ctrl+w fecha)", command, shortenHome(dir))
 
 	return m, tea.Batch(waitShellChunk(runID, ch), m.spin.Tick)
 }
@@ -1612,7 +1786,34 @@ func (m *AppModel) handleShellChunk(msg shellChunkMsg) (tea.Model, tea.Cmd) {
 	}
 	if msg.chunk.Text != "" {
 		tab.ShellBuf.WriteString(msg.chunk.Text)
-		m.updateShellTabViewport(tab)
+		if !msg.chunk.Done {
+			if m.vista != nil && m.vista.Enabled() {
+				width := max(20, m.width)
+				height := max(3, tab.Viewport.Height)
+				pages := renderer.PaginateShellBuffer(tab.ShellCmd, tab.ShellBuf.String(), width, height, m.vista.StaticArgs())
+				tab.VistaPages = pages
+				tab.VistaPageW = width
+				tab.VistaPageH = height
+				if tab.VistaPageIdx >= len(pages) {
+					tab.VistaPageIdx = max(0, len(pages)-1)
+				}
+				// Se a página atual (padrão: Página 1) já atingiu o limite e já foi renderizada,
+				// trava o terminal sem continuar renderizando nem descer; todo o resto fica no buffer.
+				pageLocked := tab.VistaLazyActive &&
+					tab.VistaRenderedPage == tab.VistaPageIdx &&
+					len(pages) > tab.VistaPageIdx &&
+					tab.VistaRenderedSrc == pages[tab.VistaPageIdx]
+				if !pageLocked {
+					now := time.Now()
+					if tab.ShellLastVistaRender.IsZero() || now.Sub(tab.ShellLastVistaRender) >= shellVistaRenderInterval {
+						m.renderShellTab(tab, true, false)
+						tab.ShellLastVistaRender = now
+					}
+				}
+			} else {
+				m.renderShellTab(tab, false, false)
+			}
+		}
 	}
 	if msg.chunk.Done {
 		tab.ShellRunning = false
@@ -1628,23 +1829,48 @@ func (m *AppModel) handleShellChunk(msg shellChunkMsg) (tea.Model, tea.Cmd) {
 		} else {
 			tab.ShellExitInfo = fmt.Sprintf("exit 0 (%s)", msg.chunk.Duration.Round(time.Millisecond))
 		}
-		m.updateShellTabViewport(tab)
+		usedVista, didRender := m.renderShellTab(tab, true, false)
 		if idx == m.activeTab {
-			m.statusMsg = fmt.Sprintf(":! %s concluído (%s) — Ctrl+w fecha", tab.ShellCmd, tab.ShellExitInfo)
+			m.statusMsg = fmt.Sprintf("%s concluído (%s) — Ctrl+w fecha", tab.ShellCmd, tab.ShellExitInfo)
+			if usedVista && didRender {
+				return m, m.startTypewriter(tab, tab.RawContent, 0)
+			}
 		}
 		return m, nil
 	}
 	return m, waitShellChunk(msg.runID, tab.ShellCh)
 }
 
-func (m *AppModel) updateShellTabViewport(tab *Tab) {
-	tab.RawContent = tab.ShellBuf.String()
+func (m *AppModel) renderShellTab(tab *Tab, allowVista, forceRender bool) (bool, bool) {
+	if tab == nil || tab.Kind != TabShell {
+		return false, false
+	}
+	raw := tab.ShellBuf.String()
+	if allowVista && m.vista != nil && m.vista.Enabled() && strings.TrimSpace(raw) != "" {
+		width := max(20, m.width)
+		height := max(3, tab.Viewport.Height)
+		pages := renderer.PaginateShellBuffer(tab.ShellCmd, raw, width, height, m.vista.StaticArgs())
+		if len(pages) > 0 {
+			usedVista, didRender := m.syncVistaLazyBuffer(tab, pages, forceRender)
+			if usedVista {
+				return true, didRender
+			}
+		}
+	}
+
+	tab.clearVistaLazy()
+	m.vistaActiveLastRender = false
+	tab.RawContent = raw
 	wasAtBottom := tab.Viewport.AtBottom()
-	tab.Viewport.SetContent(tab.RawContent)
+	savedOffset := tab.Viewport.YOffset
+	tab.Viewport.SetContent(raw)
 	if tab.AutoScroll || wasAtBottom {
 		tab.Viewport.GotoBottom()
 		tab.AutoScroll = true
+	} else {
+		tab.Viewport.SetYOffset(savedOffset)
 	}
+	return false, false
 }
 
 // --- Fase 4: Pickers fuzzy estilo Telescope ---
@@ -1740,19 +1966,38 @@ func (m *AppModel) openAgentPicker() tea.Cmd {
 
 func (m *AppModel) openMarkdownPicker(kind OverlayKind, title string) tea.Cmd {
 	skipInstructions := kind == OverlayDispatchPicker
-	files := collectMarkdownFiles(m.session.Meta.ResearchDir, skipInstructions)
-	items := make([]PickerItem, 0, len(files))
-	for _, f := range files {
-		rel, err := filepath.Rel(m.session.Meta.ResearchDir, f)
-		if err != nil {
-			rel = filepath.Base(f)
+	seen := make(map[string]struct{})
+	var items []PickerItem
+
+	addDir := func(root, tag string) {
+		if root == "" {
+			return
 		}
-		items = append(items, PickerItem{
-			Label: rel,
-			Value: f,
-			Tag:   "md",
-		})
+		for _, f := range collectMarkdownFiles(root, skipInstructions) {
+			clean := filepath.Clean(f)
+			if _, dup := seen[clean]; dup {
+				continue
+			}
+			seen[clean] = struct{}{}
+			rel, err := filepath.Rel(root, f)
+			if err != nil {
+				rel = filepath.Base(f)
+			}
+			items = append(items, PickerItem{
+				Label: rel,
+				Value: clean,
+				Tag:   tag,
+			})
+		}
 	}
+
+	if kind == OverlayDispatchPicker {
+		addDir(m.session.Meta.ResearchDir, "md")
+	} else {
+		addDir(m.session.Meta.WorkDir, "work")
+		addDir(m.session.Meta.ResearchDir, "docs")
+	}
+
 	m.overlay = kind
 	return m.picker.Open(title, items)
 }
@@ -1823,6 +2068,8 @@ func (m *AppModel) updatePicker(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.dispatchMarkdown(targetAgent, item.Value)
 	case OverlayViewPicker:
 		return m.openMarkdownView(item.Value)
+	case OverlayVistaPicker:
+		return m.playVistaFile(item.Value)
 	case OverlaySessionPicker:
 		return m.loadSessionByID(item.Value)
 	}
@@ -1959,9 +2206,112 @@ func (m *AppModel) openMarkdownView(rawPath string) (tea.Model, tea.Cmd) {
 		m.errMsg = fmt.Sprintf("erro ao abrir %s: %v", p, err)
 		return m, nil
 	}
-	m.openDocTab(p, filepath.Base(p), string(data))
+	tab := m.openDocTab(p, filepath.Base(p), string(data))
 	m.statusMsg = fmt.Sprintf("Visualizando %s (Ctrl+w fecha).", shortenHome(p))
+	if m.vistaActiveLastRender {
+		return m, m.startTypewriter(tab, tab.RawContent, 0)
+	}
 	return m, nil
+}
+
+func (m *AppModel) lastAgentReply() string {
+	if m.session == nil {
+		return ""
+	}
+	for i := len(m.session.Messages) - 1; i >= 0; i-- {
+		msg := m.session.Messages[i]
+		if msg.EffectiveRole() == session.RoleAgent && strings.TrimSpace(msg.Content) != "" {
+			return msg.Content
+		}
+	}
+	return ""
+}
+
+func (m *AppModel) handleVistaCommand(cmd Command) (tea.Model, tea.Cmd) {
+	if cmd.VistaToggle {
+		m.finishTypewriter()
+		enabled := m.vista.Toggle()
+		m.vistaLastErr = ""
+		m.historyWidth = 0
+		for _, tab := range m.tabs {
+			if !enabled {
+				tab.clearVistaLazy()
+			} else {
+				tab.VistaRenderedPage = -1
+				tab.VistaRenderedSrc = ""
+			}
+		}
+		m.refreshChatTab(false)
+		for _, tab := range m.tabs {
+			switch tab.Kind {
+			case TabDoc:
+				m.renderDocTab(tab, false)
+			case TabShell:
+				if tab.ShellBuf.Len() > 0 {
+					m.renderShellTab(tab, true, true)
+				}
+			}
+		}
+		if enabled {
+			if m.vistaLastErr != "" {
+				m.statusMsg = fmt.Sprintf("vista ativado, mas em fallback: %s", m.vistaLastErr)
+			} else {
+				m.statusMsg = "Viewport usando vista --static (lazy loading por página + typewriter)."
+			}
+		} else {
+			m.statusMsg = "Viewport usando glamour/texto puro."
+		}
+		return m, nil
+	}
+
+	if cmd.FilePath != "" {
+		return m.playVistaFile(cmd.FilePath)
+	}
+
+	// Sem argumentos: reproduz o output da aba atual (TabShell ou TabDoc), ou a última resposta do agente;
+	// se não houver conteúdo, abre o picker dos .md.
+	if cur := m.currentTab(); cur.Kind == TabShell && cur.ShellBuf.Len() > 0 {
+		md := renderer.FormatShellOutputAsMarkdown(cur.ShellCmd, cur.ShellBuf.String())
+		return m.playVistaContent(md, cur.ShellCmd)
+	} else if cur.Kind == TabDoc && strings.TrimSpace(cur.DocRawMD) != "" {
+		return m.playVistaContent(cur.DocRawMD, cur.Title)
+	}
+	if reply := m.lastAgentReply(); reply != "" {
+		return m.playVistaContent(reply, "última resposta")
+	}
+	return m, m.openMarkdownPicker(OverlayVistaPicker, "Vista --play — escolha um .md (~/.marshell/docs)")
+}
+
+func (m *AppModel) playVistaFile(rawPath string) (tea.Model, tea.Cmd) {
+	p := m.resolveMarkdownPath(rawPath)
+	info, err := os.Stat(p)
+	if err != nil || info.IsDir() {
+		m.errMsg = fmt.Sprintf("arquivo inválido para vista: %s", p)
+		return m, nil
+	}
+	execCmd, err := m.vista.PreparePlayCmd(p)
+	if err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	label := shortenHome(p)
+	m.statusMsg = fmt.Sprintf("Abrindo %s no vista --play (typewriter)...", label)
+	return m, tea.ExecProcess(execCmd, func(execErr error) tea.Msg {
+		return vistaPlayDoneMsg{label: label, err: execErr}
+	})
+}
+
+func (m *AppModel) playVistaContent(content, label string) (tea.Model, tea.Cmd) {
+	execCmd, tmpPath, err := m.vista.PreparePlayContentCmd(content)
+	if err != nil {
+		m.errMsg = err.Error()
+		return m, nil
+	}
+	m.statusMsg = fmt.Sprintf("Reproduzindo %s no vista --play (typewriter)...", label)
+	return m, tea.ExecProcess(execCmd, func(execErr error) tea.Msg {
+		_ = os.Remove(tmpPath)
+		return vistaPlayDoneMsg{label: label, err: execErr}
+	})
 }
 
 func (m *AppModel) dispatchMarkdown(agentName, rawPath string) (tea.Model, tea.Cmd) {
@@ -2293,7 +2643,14 @@ func (m *AppModel) handlePersistentAgentEvent(msg persistentAgentEventMsg) (tea.
 		})
 		m.agentBuf.Reset()
 		m.historyWidth = 0
-		m.refreshChatTab(false)
+		didRender := m.refreshChatTab(false)
+
+		var twCmd tea.Cmd
+		if m.vistaActiveLastRender && didRender {
+			if chatTab, _ := m.findChatTab(); chatTab != nil {
+				twCmd = m.startTypewriter(chatTab, chatTab.RawContent, 0)
+			}
+		}
 
 		// Verificação segura de troca de work_dir sugerida pelo agente.
 		if suggested, ok := agent.DetectWorkDirSuggestion(reply); ok {
@@ -2309,7 +2666,11 @@ func (m *AppModel) handlePersistentAgentEvent(msg persistentAgentEventMsg) (tea.
 			}
 		}
 		// Mantém o processo vivo em segundo plano escutando os próximos turnos.
-		return m, waitPersistentAgentEvent(msg.runID, tab.AgentProc.Events())
+		waitCmd := waitPersistentAgentEvent(msg.runID, tab.AgentProc.Events())
+		if twCmd != nil {
+			return m, tea.Batch(waitCmd, twCmd)
+		}
+		return m, waitCmd
 
 	case agent.PersistentEventExit:
 		wasBusy := tab.AgentBusy
@@ -2396,7 +2757,14 @@ func (m *AppModel) handleAgentChunk(msg agentChunkMsg) (tea.Model, tea.Cmd) {
 		})
 		m.agentBuf.Reset()
 		m.historyWidth = 0
-		m.refreshChatTab(false)
+		didRender := m.refreshChatTab(false)
+
+		var twCmd tea.Cmd
+		if m.vistaActiveLastRender && didRender {
+			if chatTab, _ := m.findChatTab(); chatTab != nil {
+				twCmd = m.startTypewriter(chatTab, chatTab.RawContent, 0)
+			}
+		}
 
 		// Verificação segura de troca de work_dir sugerida pelo agente.
 		if suggested, ok := agent.DetectWorkDirSuggestion(reply); ok {
@@ -2411,7 +2779,7 @@ func (m *AppModel) handleAgentChunk(msg agentChunkMsg) (tea.Model, tea.Cmd) {
 				m.mode = ModeConfirmDir
 			}
 		}
-		return m, nil
+		return m, twCmd
 	}
 	return m, waitAgentChunk(m.agentRunID, m.agentCh)
 }
@@ -2576,22 +2944,308 @@ func (m *AppModel) loadSessionByID(id string) (tea.Model, tea.Cmd) {
 
 // --- Renderização do viewport de chat (TabChat) ---
 
-func (m *AppModel) refreshChatTab(resetTop bool) {
-	chatTab, _ := m.findChatTab()
-	if chatTab == nil {
-		return
+func (m *AppModel) findTabByID(id int) *Tab {
+	for _, tab := range m.tabs {
+		if tab.ID == id {
+			return tab
+		}
+	}
+	return nil
+}
+
+func visiblePageCharRange(fullText string, yOffset, height int) (int, int) {
+	lines := strings.Split(fullText, "\n")
+	if len(lines) == 0 {
+		return 0, 0
+	}
+	if yOffset < 0 {
+		yOffset = 0
+	}
+	if yOffset > len(lines) {
+		yOffset = len(lines)
+	}
+	endLine := len(lines)
+	if height > 0 && yOffset+height < endLine {
+		endLine = yOffset + height
+	}
+	startChars := 0
+	if yOffset > 0 {
+		startChars = renderer.CountVisibleNonSpace(strings.Join(lines[:yOffset], "\n"))
+	}
+	endChars := renderer.CountVisibleNonSpace(strings.Join(lines[:endLine], "\n"))
+	return startChars, endChars
+}
+
+func (m *AppModel) tabPageInfo(tab *Tab) PageInfo {
+	if tab != nil && tab.VistaLazyActive && len(tab.VistaPages) > 0 {
+		cur := tab.VistaPageIdx + 1
+		if cur < 1 {
+			cur = 1
+		}
+		if cur > len(tab.VistaPages) {
+			cur = len(tab.VistaPages)
+		}
+		return PageInfo{Current: cur, Total: len(tab.VistaPages)}
+	}
+	if tab == nil {
+		return PageInfo{Current: 1, Total: 1}
+	}
+	return ViewportPage(tab.Viewport)
+}
+
+// syncVistaLazyBuffer atualiza a lista de páginas do buffer da aba e renderiza SOB DEMANDA
+// apenas a página atual (`tab.VistaPageIdx`) com `--height <vp.Height>`, travando o viewport
+// no topo da página sem descer nem re-renderizar quando a página atual já atingiu o limite.
+func (m *AppModel) syncVistaLazyBuffer(tab *Tab, pages []string, forceRender bool) (bool, bool) {
+	if tab == nil || m.vista == nil || !m.vista.Enabled() || len(pages) == 0 {
+		return false, false
+	}
+	width := max(20, m.width)
+	height := max(3, tab.Viewport.Height)
+	tab.VistaPages = pages
+	tab.VistaPageW = width
+	tab.VistaPageH = height
+	if tab.VistaPageIdx < 0 {
+		tab.VistaPageIdx = 0
+	}
+	if tab.VistaPageIdx >= len(pages) {
+		tab.VistaPageIdx = len(pages) - 1
 	}
 
-	mdWidth := max(20, m.width-2)
-	if m.historyWidth != mdWidth {
-		m.md.SetWidth(mdWidth)
+	pageSrc := pages[tab.VistaPageIdx]
+	if !forceRender && tab.VistaLazyActive &&
+		tab.VistaRenderedPage == tab.VistaPageIdx &&
+		tab.VistaRenderedSrc == pageSrc {
+		m.vistaActiveLastRender = true
+		return true, false
+	}
+
+	out, err := m.vista.RenderStaticPage(context.Background(), pageSrc, width, height)
+	if err != nil || out == "" {
+		if err != nil {
+			m.vistaLastErr = err.Error()
+		}
+		return false, false
+	}
+
+	m.vistaActiveLastRender = true
+	m.vistaLastErr = ""
+	tab.VistaLazyActive = true
+	tab.VistaRenderedPage = tab.VistaPageIdx
+	tab.VistaRenderedSrc = pageSrc
+	tab.RawContent = out
+	tab.Viewport.SetContent(out)
+	tab.Viewport.GotoTop()
+	tab.AutoScroll = false
+	return true, true
+}
+
+func (m *AppModel) jumpToVistaPage(tab *Tab, targetIdx int) tea.Cmd {
+	if tab == nil || !tab.VistaLazyActive || len(tab.VistaPages) == 0 {
+		return nil
+	}
+	if m.twActive {
+		m.finishTypewriter()
+	}
+	if targetIdx < 0 {
+		targetIdx = 0
+	}
+	if targetIdx >= len(tab.VistaPages) {
+		targetIdx = len(tab.VistaPages) - 1
+	}
+	if targetIdx == tab.VistaPageIdx {
+		return nil
+	}
+	tab.VistaPageIdx = targetIdx
+	// Invalida cache do vista para garantir nova renderização a cada troca de página.
+	m.vista.InvalidateCache()
+	usedVista, didRender := m.syncVistaLazyBuffer(tab, tab.VistaPages, true)
+	if !usedVista || !didRender {
+		return nil
+	}
+	return m.startTypewriter(tab, tab.RawContent, 0)
+}
+
+func (m *AppModel) turnPage(delta int) tea.Cmd {
+	if delta == 0 {
+		return nil
+	}
+	if m.twActive {
+		m.finishTypewriter()
+	}
+	tab := m.currentTab()
+	if tab.VistaLazyActive && len(tab.VistaPages) > 0 {
+		return m.jumpToVistaPage(tab, tab.VistaPageIdx+delta)
+	}
+
+	vp := &tab.Viewport
+	info := ViewportPage(*vp)
+	targetPage := info.Current + delta
+	if targetPage < 1 {
+		targetPage = 1
+	}
+	if targetPage > info.Total {
+		targetPage = info.Total
+	}
+	if targetPage == info.Current {
+		return nil
+	}
+
+	maxOffset := max(0, vp.TotalLineCount()-vp.Height)
+	newOffset := (targetPage - 1) * vp.Height
+	if targetPage == info.Total || newOffset > maxOffset {
+		newOffset = maxOffset
+	}
+	if newOffset < 0 {
+		newOffset = 0
+	}
+	vp.SetYOffset(newOffset)
+	m.syncActiveAutoScroll()
+	return nil
+}
+
+func (m *AppModel) startTypewriter(tab *Tab, fullText string, baseReveal int) tea.Cmd {
+	if tab == nil || strings.TrimSpace(fullText) == "" {
+		return nil
+	}
+	total := renderer.CountVisibleNonSpace(fullText)
+	if total <= 0 {
+		m.finishTypewriter()
+		return nil
+	}
+	pageStart, pageEnd := visiblePageCharRange(fullText, tab.Viewport.YOffset, tab.Viewport.Height)
+	if baseReveal < pageStart {
+		baseReveal = pageStart
+	}
+	targetTotal := pageEnd
+	if targetTotal <= 0 || targetTotal > total {
+		targetTotal = total
+	}
+	if baseReveal >= targetTotal {
+		m.finishTypewriter()
+		return nil
+	}
+	if baseReveal < 0 {
+		baseReveal = 0
+	}
+	m.twActive = true
+	m.twTabID = tab.ID
+	m.twFullText = fullText
+	m.twBaseReveal = baseReveal
+	m.twTotal = targetTotal
+	m.twStart = time.Now()
+	if m.twSpeed <= 0 {
+		m.twSpeed = vistaTypewriterDefaultSpeed
+	}
+
+	initial := baseReveal + 1
+	if initial > targetTotal {
+		initial = targetTotal
+	}
+	savedOffset := tab.Viewport.YOffset
+	tab.Viewport.SetContent(renderer.TypewriterSlice(fullText, initial))
+	tab.Viewport.SetYOffset(savedOffset)
+	return nextTypewriterTick()
+}
+
+func (m *AppModel) handleTypewriterTick(now time.Time) tea.Cmd {
+	if !m.twActive {
+		return nil
+	}
+	tab := m.findTabByID(m.twTabID)
+	if tab == nil {
+		m.twActive = false
+		return nil
+	}
+	elapsed := now.Sub(m.twStart)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	revealed := m.twBaseReveal + int(elapsed.Seconds()*m.twSpeed) + 1
+	if revealed >= m.twTotal {
+		m.finishTypewriter()
+		return nil
+	}
+
+	savedOffset := tab.Viewport.YOffset
+	tab.Viewport.SetContent(renderer.TypewriterSlice(m.twFullText, revealed))
+	tab.Viewport.SetYOffset(savedOffset)
+	return nextTypewriterTick()
+}
+
+func (m *AppModel) finishTypewriter() {
+	if !m.twActive {
+		return
+	}
+	tab := m.findTabByID(m.twTabID)
+	full := m.twFullText
+	m.twActive = false
+	m.twTabID = 0
+	m.twFullText = ""
+	m.twBaseReveal = 0
+	m.twTotal = 0
+	if tab != nil && full != "" {
+		savedOffset := tab.Viewport.YOffset
+		tab.Viewport.SetContent(full)
+		tab.Viewport.SetYOffset(savedOffset)
+	}
+}
+
+func nextTypewriterTick() tea.Cmd {
+	return tea.Tick(time.Second/time.Duration(vistaTypewriterFPS), func(t time.Time) tea.Msg {
+		return vistaTypewriterTickMsg(t)
+	})
+}
+
+func (m *AppModel) refreshChatTab(resetTop bool) bool {
+	chatTab, _ := m.findChatTab()
+	if chatTab == nil {
+		return false
+	}
+
+	if resetTop {
+		chatTab.VistaPageIdx = 0
+		chatTab.VistaRenderedPage = -1
+		chatTab.VistaRenderedSrc = ""
+	}
+
+	renderWidth := max(20, m.width)
+	renderHeight := max(3, chatTab.Viewport.Height)
+
+	if m.vista != nil && m.vista.Enabled() && !m.agentRunning {
+		rawMD := m.buildConversationMarkdown()
+		if strings.TrimSpace(rawMD) == "" {
+			chatTab.clearVistaLazy()
+			m.renderedHistory = ""
+			m.historyWidth = renderWidth
+			chatTab.RawContent = ""
+			chatTab.Viewport.SetContent("")
+			chatTab.Viewport.GotoTop()
+			return false
+		}
+		pages := renderer.PaginateMarkdownBuffer(rawMD, renderWidth, renderHeight, m.vista.StaticArgs())
+		if len(pages) > 0 {
+			force := m.historyWidth != renderWidth || chatTab.VistaPageW != renderWidth || chatTab.VistaPageH != renderHeight
+			usedVista, didRender := m.syncVistaLazyBuffer(chatTab, pages, force)
+			if usedVista {
+				m.renderedHistory = chatTab.RawContent
+				m.historyWidth = renderWidth
+				return didRender
+			}
+		}
+	}
+
+	chatTab.clearVistaLazy()
+	m.vistaActiveLastRender = false
+	if m.historyWidth != renderWidth {
 		rawMD := m.buildConversationMarkdown()
 		if rawMD == "" {
 			m.renderedHistory = ""
 		} else {
+			m.md.SetWidth(max(20, renderWidth-2))
 			m.renderedHistory = m.md.Render(rawMD)
 		}
-		m.historyWidth = mdWidth
+		m.historyWidth = renderWidth
 	}
 
 	content := m.renderedHistory
@@ -2601,6 +3255,7 @@ func (m *AppModel) refreshChatTab(resetTop bool) {
 	chatTab.RawContent = content
 
 	wasAtBottom := chatTab.Viewport.AtBottom()
+	savedOffset := chatTab.Viewport.YOffset
 	chatTab.Viewport.SetContent(content)
 	if resetTop {
 		chatTab.Viewport.GotoTop()
@@ -2608,7 +3263,10 @@ func (m *AppModel) refreshChatTab(resetTop bool) {
 	} else if chatTab.AutoScroll || wasAtBottom {
 		chatTab.Viewport.GotoBottom()
 		chatTab.AutoScroll = true
+	} else {
+		chatTab.Viewport.SetYOffset(savedOffset)
 	}
+	return false
 }
 
 func (m *AppModel) updateStreamingViewport() {
@@ -2616,6 +3274,41 @@ func (m *AppModel) updateStreamingViewport() {
 	if chatTab == nil {
 		return
 	}
+	if m.vista != nil && m.vista.Enabled() {
+		// Salva tudo no buffer completo da conversa + streaming e mantém travado na página atual
+		// sem continuar renderizando ou descendo após a Página 1 atingir o limite.
+		width := max(20, m.width)
+		height := max(3, chatTab.Viewport.Height)
+		rawMD := m.buildConversationMarkdown()
+		streamRaw := m.agentBuf.String()
+		if streamRaw != "" {
+			if rawMD != "" {
+				rawMD += "\n\n---\n\n"
+			}
+			rawMD += fmt.Sprintf("### Agente `%s` (streaming...)\n\n%s", m.agentTarget, streamRaw)
+		}
+		pages := renderer.PaginateMarkdownBuffer(rawMD, width, height, m.vista.StaticArgs())
+		if len(pages) > 0 {
+			chatTab.VistaPages = pages
+			chatTab.VistaPageW = width
+			chatTab.VistaPageH = height
+			if chatTab.VistaPageIdx >= len(pages) {
+				chatTab.VistaPageIdx = max(0, len(pages)-1)
+			}
+			pageLocked := chatTab.VistaLazyActive &&
+				chatTab.VistaRenderedPage == chatTab.VistaPageIdx &&
+				chatTab.VistaRenderedSrc == pages[chatTab.VistaPageIdx]
+			if !pageLocked {
+				now := time.Now()
+				if m.streamLastRender.IsZero() || now.Sub(m.streamLastRender) >= streamRenderInterval {
+					_, _ = m.syncVistaLazyBuffer(chatTab, pages, false)
+					m.streamLastRender = now
+				}
+			}
+			return
+		}
+	}
+
 	now := time.Now()
 	raw := m.agentBuf.String()
 	if raw != "" && (m.streamLastRender.IsZero() || now.Sub(m.streamLastRender) >= streamRenderInterval) {
@@ -2691,9 +3384,9 @@ Orquestrador TUI de subagentes com separação explícita de diretórios:
 - **Agente ativo:** `+"`%s`"+`
 
 ## Atalhos (NORMAL)
-- `+"`j` / `k`"+` — rolar linha
+- `+"`←` / `→`"+` ou `+"`j` / `l`"+` (também `+"`PgUp` / `PgDn`"+`, `+"`Ctrl+b`"+`) — página anterior / próxima página (re-renderiza o `+"`vista`"+` a cada página)
+- `+"`↑` / `↓`"+` ou `+"`k`"+` — rolar linha
 - `+"`Ctrl+d` / `Ctrl+u`"+` — meia página
-- `+"`PgDn` / `PgUp`"+` ou `+"`Ctrl+b`"+` — página inteira
 - `+"`g` / `G`"+` — início / fim
 - `+"`Ctrl+f`"+` — buscar no buffer (`+"`n` / `N`"+` próxima/anterior)
 - `+"`Alt+1`..`Alt+9`"+` — alternar sub-página (`+"`1/1 - [cmd]`"+`)
@@ -2821,8 +3514,16 @@ func (m *AppModel) renderStatusLine() string {
 
 	sep := m.styles.Dim.Render(" | ")
 
-	pageBadge := m.styles.PageBadge.Render(FormatPage(ViewportPage(tab.Viewport)))
+	pageBadge := m.styles.PageBadge.Render(FormatPage(m.tabPageInfo(tab)))
 	right := lipgloss.JoinHorizontal(lipgloss.Center, sep, pageBadge)
+	if m.vista != nil && m.vista.Enabled() {
+		vLabel := "vista"
+		if m.vistaLastErr != "" {
+			vLabel = "vista:fallback"
+		}
+		vistaBadge := m.styles.VistaBadge.Render(vLabel)
+		right = lipgloss.JoinHorizontal(lipgloss.Center, sep, vistaBadge, right)
+	}
 
 	// Calcula o orçamento disponível para dirBadge (preservando espaço para sub-página, streaming e título da sessão).
 	var extraLeft string

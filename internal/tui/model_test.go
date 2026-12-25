@@ -904,11 +904,12 @@ func TestSlashCommandsAutocompleteHelpAndCtrlFSearch(t *testing.T) {
 	m, _, _ := newTestAppModel(t)
 	defer m.Cleanup()
 
-	// ':' em NORMAL não entra mais em ModeCommand; '/' entra com prompt '/' e autocompletion.
+	// ':' funciona como alias de compatibilidade (ex: :vista) abrindo o mesmo ModeCommand com prompt '/'.
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{':'}})
-	if m.mode != ModeNormal {
-		t.Fatalf("expected ':' ignored in NORMAL, got mode=%v", m.mode)
+	if m.mode != ModeCommand || m.cmdIn.Prompt != "/" {
+		t.Fatalf("expected ':' alias to open ModeCommand with '/' prompt, mode=%v prompt=%q", m.mode, m.cmdIn.Prompt)
 	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
 	if m.mode != ModeCommand || m.cmdIn.Prompt != "/" {
 		t.Fatalf("expected ModeCommand with '/' prompt, mode=%v prompt=%q", m.mode, m.cmdIn.Prompt)
@@ -1204,5 +1205,513 @@ func TestSwitchProviderMidConversationPromptsOKOrShareContext(t *testing.T) {
 	}
 	if m.pendingSharedContext != "" {
 		t.Fatalf("expected empty pendingSharedContext on OK, got %q", m.pendingSharedContext)
+	}
+}
+
+func TestVistaIntegrationToggleFallbackDebounceAndPlay(t *testing.T) {
+	tmp := t.TempDir()
+	researchDir := filepath.Join(tmp, "docs")
+	workDir := filepath.Join(tmp, "work")
+	_ = os.MkdirAll(researchDir, 0o755)
+	_ = os.MkdirAll(workDir, 0o755)
+
+	specPath := filepath.Join(researchDir, "demo.md")
+	if err := os.WriteFile(specPath, []byte("# Demo Vista\nLinha 1\nLinha 2"), 0o644); err != nil {
+		t.Fatalf("write demo.md: %v", err)
+	}
+	workMD := filepath.Join(workDir, "work-readme.md")
+	if err := os.WriteFile(workMD, []byte("# Work README\nDetalhes"), 0o644); err != nil {
+		t.Fatalf("write work-readme.md: %v", err)
+	}
+
+	renderCountFile := filepath.Join(tmp, "vista_calls.txt")
+	fakeVista := filepath.Join(tmp, "fake-vista")
+	script := `#!/bin/sh
+echo call >> "` + renderCountFile + `"
+printf 'VISTA_RENDERED_MARKER\n'
+cat
+`
+	if err := os.WriteFile(fakeVista, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-vista: %v", err)
+	}
+
+	cfg := &config.Config{
+		ResearchDir:  researchDir,
+		DefaultAgent: "agy-research",
+		SubmitKey:    "enter",
+		SessionsDir:  filepath.Join(tmp, "sessions"),
+		Vista: config.VistaConfig{
+			Enabled:    true,
+			Binary:     fakeVista,
+			StaticArgs: []string{"--margin", "2"},
+			PlayArgs:   []string{"--anim", "typewriter", "--fps", "30"},
+		},
+		Agents: []config.AgentConfig{
+			{
+				Name:    "agy-research",
+				Role:    config.RoleResearch,
+				Mode:    config.ModeStream,
+				Type:    "cli",
+				Command: "sh",
+				Args:    []string{"-c", `printf "ok"`},
+			},
+		},
+	}
+
+	if origWD, err := os.Getwd(); err == nil {
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+	}
+	m, err := NewAppModel(cfg, workDir)
+	if err != nil {
+		t.Fatalf("NewAppModel error: %v", err)
+	}
+	m.SetShellHistoryPath(filepath.Join(tmp, ".bash_history"))
+	m.SetModelDiscoverer(nil)
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	defer m.Cleanup()
+
+	// 1. /vista sem argumentos e sem resposta do agente abre picker fuzzy com .md de work_dir e research_dir.
+	if !strings.Contains(m.renderStatusLine(), "vista") {
+		t.Fatalf("expected 'vista' badge in statusline, got %q", m.renderStatusLine())
+	}
+	m.executeCommand("/vista")
+	if m.overlay != OverlayVistaPicker || len(m.picker.All) < 2 {
+		t.Fatalf("expected OverlayVistaPicker with work_dir and research_dir .md files, overlay=%v items=%+v", m.overlay, m.picker.All)
+	}
+	foundWork, foundDocs := false, false
+	for _, it := range m.picker.All {
+		if it.Label == "work-readme.md" && it.Tag == "work" {
+			foundWork = true
+		}
+		if it.Label == "demo.md" && it.Tag == "docs" {
+			foundDocs = true
+		}
+	}
+	if !foundWork || !foundDocs {
+		t.Fatalf("expected both work and docs markdown items in /vista picker, got %+v", m.picker.All)
+	}
+	m.picker.Close()
+	m.overlay = OverlayNone
+
+	// 2. /view demo.md renderiza com vista --static e inicia animação typewriter inline (Space conclui).
+	_, viewCmd := m.executeCommand("/view demo.md")
+	docTab := m.currentTab()
+	if docTab.Kind != TabDoc || !strings.Contains(docTab.RawContent, "VISTA_RENDERED_MARKER") {
+		t.Fatalf("expected vista --static output in TabDoc, got %q", docTab.RawContent)
+	}
+	if !m.twActive || viewCmd == nil {
+		t.Fatalf("expected inline typewriter active on vista render, active=%v cmd=%v", m.twActive, viewCmd)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
+	if m.twActive {
+		t.Fatal("expected Space to complete inline typewriter animation")
+	}
+
+	// 3. /vista toggle alterna para glamour em tempo real e volta para vista.
+	m.executeCommand("/vista toggle")
+	if m.vista.Enabled() {
+		t.Fatal("expected vista disabled after toggle")
+	}
+	if strings.Contains(docTab.RawContent, "VISTA_RENDERED_MARKER") {
+		t.Fatalf("expected glamour fallback after disabling vista, got %q", docTab.RawContent)
+	}
+	m.executeCommand("/vista toggle")
+	if !m.vista.Enabled() || !strings.Contains(docTab.RawContent, "VISTA_RENDERED_MARKER") {
+		t.Fatalf("expected vista re-enabled after second toggle, enabled=%v content=%q", m.vista.Enabled(), docTab.RawContent)
+	}
+
+	// 4. Resize dispara debounce (não spawna vista imediatamente em rajadas de WindowSizeMsg).
+	callsBeforeResize, _ := os.ReadFile(renderCountFile)
+	_, tickCmd1 := m.Update(tea.WindowSizeMsg{Width: 110, Height: 24})
+	_, tickCmd2 := m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	if tickCmd1 == nil || tickCmd2 == nil {
+		t.Fatal("expected debounce tick cmd on resize while vista enabled")
+	}
+	callsDuringResize, _ := os.ReadFile(renderCountFile)
+	if string(callsDuringResize) != string(callsBeforeResize) {
+		t.Fatal("expected zero vista calls during debounced resize burst")
+	}
+	// Mensagem de debounce obsoleta é ignorada; somente a mais recente re-renderiza.
+	m.Update(vistaResizeDebounceMsg{seq: m.resizeSeq - 1})
+	callsStale, _ := os.ReadFile(renderCountFile)
+	if string(callsStale) != string(callsBeforeResize) {
+		t.Fatal("stale debounce seq must not trigger vista render")
+	}
+	m.Update(vistaResizeDebounceMsg{seq: m.resizeSeq})
+	callsAfterDebounce, _ := os.ReadFile(renderCountFile)
+	if len(callsAfterDebounce) <= len(callsBeforeResize) {
+		t.Fatal("expected vista render after latest debounce message")
+	}
+
+	// 5. Saídas de comandos shell (`ls`, `echo`, etc.) também passam pelo vista --static com typewriter no Done,
+	//    mantêm busca Ctrl+f sobre o texto original, alternam para texto puro com /vista toggle e aceitam /vista (play).
+	_, shellCmd := m.executeShellInput("echo texto-puro")
+	if shellCmd == nil {
+		t.Fatalf("expected shell cmd, errMsg=%q", m.errMsg)
+	}
+	shellTab := m.currentTab()
+	_, shellDoneCmd := m.handleShellChunk(shellChunkMsg{runID: shellTab.ShellRunID, chunk: shell.Chunk{Text: "texto-puro\nlinha-2\n", Done: true}})
+	if !strings.Contains(shellTab.RawContent, "VISTA_RENDERED_MARKER") || !strings.Contains(shellTab.RawContent, "### $ echo texto-puro") {
+		t.Fatalf("expected shell output rendered via vista --static, got %q", shellTab.RawContent)
+	}
+	if !m.twActive || shellDoneCmd == nil {
+		t.Fatalf("expected inline typewriter active on finished TabShell vista render, active=%v cmd=%v", m.twActive, shellDoneCmd)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}})
+	if m.twActive {
+		t.Fatal("expected Space to finish TabShell inline typewriter")
+	}
+	if matches := FindMatchingLines(m.activeSearchContent(), "texto-puro"); len(matches) == 0 {
+		t.Fatalf("expected Ctrl+f search content to still match plain shell text, got %q", m.activeSearchContent())
+	}
+
+	// /vista sem argumentos na TabShell ativa reproduz o output do comando no vista --play.
+	_, playShellCmd := m.executeCommand("/vista")
+	if playShellCmd == nil {
+		t.Fatalf("expected tea.ExecProcess cmd for /vista on active TabShell, errMsg=%q", m.errMsg)
+	}
+
+	// /vista toggle desliga vista na TabShell (volta para texto puro) e liga novamente.
+	m.executeCommand("/vista toggle")
+	if strings.Contains(shellTab.RawContent, "VISTA_RENDERED_MARKER") || !strings.Contains(shellTab.RawContent, "texto-puro") {
+		t.Fatalf("expected plain text shell output when vista toggled off, got %q", shellTab.RawContent)
+	}
+	m.executeCommand("/vista toggle")
+	if !strings.Contains(shellTab.RawContent, "VISTA_RENDERED_MARKER") {
+		t.Fatalf("expected vista restored on TabShell after second toggle, got %q", shellTab.RawContent)
+	}
+
+	// 6. /vista demo.md e /vista (com resposta do agente, fora da TabShell) retornam tea.ExecProcess cmd.
+	_, playFileCmd := m.executeCommand("/vista demo.md")
+	if playFileCmd == nil {
+		t.Fatalf("expected tea.ExecProcess cmd for /vista demo.md, errMsg=%q", m.errMsg)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlT})
+	_ = m.sessions.AppendMessage(m.session, session.Message{
+		Role:    session.RoleAgent,
+		Agent:   "agy-research",
+		Dir:     researchDir,
+		Content: "# Resposta Final\nTudo pronto.",
+	})
+	_, playReplyCmd := m.executeCommand("/vista")
+	if playReplyCmd == nil {
+		t.Fatalf("expected tea.ExecProcess cmd for /vista on last agent reply, errMsg=%q", m.errMsg)
+	}
+
+	// 7. Fallback silencioso para glamour/texto puro se o binário vista não existir.
+	cfgMissing := *cfg
+	cfgMissing.Vista.Binary = filepath.Join(tmp, "binario-inexistente")
+	m2, err := NewAppModel(&cfgMissing, workDir)
+	if err != nil {
+		t.Fatalf("NewAppModel missing vista error: %v", err)
+	}
+	m2.SetShellHistoryPath(filepath.Join(tmp, ".bash_history"))
+	m2.SetModelDiscoverer(nil)
+	m2.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	defer m2.Cleanup()
+	m2.executeCommand("/view demo.md")
+	if m2.errMsg != "" || len(FindMatchingLines(m2.currentTab().RawContent, "Demo Vista")) == 0 {
+		t.Fatalf("expected silent glamour fallback when vista binary missing, err=%q content=%q", m2.errMsg, m2.currentTab().RawContent)
+	}
+	_, _ = m2.executeShellInput("echo fallback-ok")
+	st2 := m2.currentTab()
+	m2.handleShellChunk(shellChunkMsg{runID: st2.ShellRunID, chunk: shell.Chunk{Text: "fallback-ok\n", Done: true}})
+	if m2.errMsg != "" || !strings.Contains(st2.RawContent, "fallback-ok") {
+		t.Fatalf("expected silent plain-text shell fallback when vista binary missing, err=%q content=%q", m2.errMsg, st2.RawContent)
+	}
+}
+
+func TestPageNavigationWithArrowsAndJLRerendersVista(t *testing.T) {
+	tmp := t.TempDir()
+	researchDir := filepath.Join(tmp, "docs")
+	workDir := filepath.Join(tmp, "work")
+	_ = os.MkdirAll(researchDir, 0o755)
+	_ = os.MkdirAll(workDir, 0o755)
+
+	var longMD strings.Builder
+	longMD.WriteString("# Documento Paginado\n\n")
+	for i := 1; i <= 70; i++ {
+		longMD.WriteString("Linha de conteúdo numerada para testar múltiplas páginas no vista\n")
+	}
+	docPath := filepath.Join(researchDir, "longo.md")
+	if err := os.WriteFile(docPath, []byte(longMD.String()), 0o644); err != nil {
+		t.Fatalf("write longo.md: %v", err)
+	}
+
+	callCountFile := filepath.Join(tmp, "vista_page_calls.txt")
+	fakeVista := filepath.Join(tmp, "fake-vista")
+	script := `#!/bin/sh
+echo call >> "` + callCountFile + `"
+printf 'VISTA_PAGE_RENDER\n'
+cat
+`
+	if err := os.WriteFile(fakeVista, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-vista: %v", err)
+	}
+
+	countCalls := func() int {
+		data, err := os.ReadFile(callCountFile)
+		if err != nil {
+			return 0
+		}
+		trimmed := strings.TrimSpace(string(data))
+		if trimmed == "" {
+			return 0
+		}
+		return len(strings.Split(trimmed, "\n"))
+	}
+
+	cfg := &config.Config{
+		ResearchDir:  researchDir,
+		DefaultAgent: "agy-research",
+		SubmitKey:    "enter",
+		SessionsDir:  filepath.Join(tmp, "sessions"),
+		Vista: config.VistaConfig{
+			Enabled:  true,
+			Binary:   fakeVista,
+			PlayArgs: []string{"--anim", "typewriter", "--fps", "30"},
+		},
+		Agents: []config.AgentConfig{
+			{
+				Name:    "agy-research",
+				Role:    config.RoleResearch,
+				Mode:    config.ModeStream,
+				Type:    "cli",
+				Command: "sh",
+				Args:    []string{"-c", `printf "ok"`},
+			},
+		},
+	}
+
+	if origWD, err := os.Getwd(); err == nil {
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+	}
+	m, err := NewAppModel(cfg, workDir)
+	if err != nil {
+		t.Fatalf("NewAppModel error: %v", err)
+	}
+	m.SetShellHistoryPath(filepath.Join(tmp, ".bash_history"))
+	m.SetModelDiscoverer(nil)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 20})
+	defer m.Cleanup()
+
+	m.executeCommand("/view longo.md")
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}}) // conclui typewriter inicial
+
+	tab := m.currentTab()
+	p1 := m.tabPageInfo(tab)
+	if !tab.VistaLazyActive || p1.Current != 1 || p1.Total < 3 {
+		t.Fatalf("expected lazy vista with at least 3 pages starting at 1, lazy=%v page=%d/%d", tab.VistaLazyActive, p1.Current, p1.Total)
+	}
+	baseCalls := countCalls()
+
+	// Na página 1, rolagem vertical (down/ctrl+d) fica travada e Left/'j' não disparam chamada extra.
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlD})
+	if tab.Viewport.YOffset != 0 {
+		t.Fatalf("expected viewport locked at YOffset=0 in lazy vista mode, got %d", tab.Viewport.YOffset)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if got := countCalls(); got != baseCalls {
+		t.Fatalf("expected no extra vista calls at page 1 boundary, had %d now %d", baseCalls, got)
+	}
+
+	// Right arrow faz lazy load da Página 2, re-renderiza vista e reinicia typewriter.
+	_, cmdRight := m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	p2 := m.tabPageInfo(tab)
+	if p2.Current != 2 {
+		t.Fatalf("expected page 2 after Right arrow, got %d/%d", p2.Current, p2.Total)
+	}
+	if got := countCalls(); got != baseCalls+1 {
+		t.Fatalf("expected vista re-rendered on Right arrow (calls %d -> %d)", baseCalls, got)
+	}
+	if !m.twActive || cmdRight == nil || tab.Viewport.YOffset != 0 {
+		t.Fatalf("expected typewriter active on locked page 2, active=%v yOffset=%d cmd=%v", m.twActive, tab.Viewport.YOffset, cmdRight)
+	}
+
+	// 'l' faz lazy load da Página 3 e re-renderiza vista novamente.
+	_, cmdL := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	p3 := m.tabPageInfo(tab)
+	if p3.Current != 3 {
+		t.Fatalf("expected page 3 after 'l', got %d/%d", p3.Current, p3.Total)
+	}
+	if got := countCalls(); got != baseCalls+2 || !m.twActive || cmdL == nil {
+		t.Fatalf("expected vista re-rendered on 'l' (calls=%d want=%d, tw=%v)", got, baseCalls+2, m.twActive)
+	}
+
+	// 'j' volta para Página 2 e re-renderiza vista novamente.
+	_, cmdJ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	pBack2 := m.tabPageInfo(tab)
+	if pBack2.Current != 2 {
+		t.Fatalf("expected page 2 after 'j', got %d/%d", pBack2.Current, pBack2.Total)
+	}
+	if got := countCalls(); got != baseCalls+3 || !m.twActive || cmdJ == nil {
+		t.Fatalf("expected vista re-rendered on 'j' (calls=%d want=%d, tw=%v)", got, baseCalls+3, m.twActive)
+	}
+
+	// Left arrow volta para Página 1 e re-renderiza vista novamente.
+	_, cmdLeft := m.Update(tea.KeyMsg{Type: tea.KeyLeft})
+	pBack1 := m.tabPageInfo(tab)
+	if pBack1.Current != 1 {
+		t.Fatalf("expected page 1 after Left arrow, got %d/%d", pBack1.Current, pBack1.Total)
+	}
+	if got := countCalls(); got != baseCalls+4 || !m.twActive || cmdLeft == nil || m.twBaseReveal != 0 {
+		t.Fatalf("expected vista re-rendered on Left arrow (calls=%d want=%d, tw=%v, base=%d)", got, baseCalls+4, m.twActive, m.twBaseReveal)
+	}
+}
+
+func TestVistaLazyBufferLocksPage1DuringStreaming(t *testing.T) {
+	tmp := t.TempDir()
+	researchDir := filepath.Join(tmp, "docs")
+	workDir := filepath.Join(tmp, "work")
+	_ = os.MkdirAll(researchDir, 0o755)
+	_ = os.MkdirAll(workDir, 0o755)
+
+	callCountFile := filepath.Join(tmp, "lazy_stream_calls.txt")
+	lastArgsFile := filepath.Join(tmp, "lazy_stream_args.txt")
+	fakeVista := filepath.Join(tmp, "fake-vista")
+	script := `#!/bin/sh
+echo call >> "` + callCountFile + `"
+printf '%s\n' "$*" > "` + lastArgsFile + `"
+cat
+`
+	if err := os.WriteFile(fakeVista, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake-vista: %v", err)
+	}
+
+	countCalls := func() int {
+		data, err := os.ReadFile(callCountFile)
+		if err != nil {
+			return 0
+		}
+		trimmed := strings.TrimSpace(string(data))
+		if trimmed == "" {
+			return 0
+		}
+		return len(strings.Split(trimmed, "\n"))
+	}
+
+	cfg := &config.Config{
+		ResearchDir:  researchDir,
+		DefaultAgent: "agy-research",
+		SubmitKey:    "enter",
+		SessionsDir:  filepath.Join(tmp, "sessions"),
+		Vista: config.VistaConfig{
+			Enabled:  true,
+			Binary:   fakeVista,
+			PlayArgs: []string{"--anim", "typewriter", "--fps", "30"},
+		},
+		Agents: []config.AgentConfig{
+			{
+				Name:    "agy-research",
+				Role:    config.RoleResearch,
+				Mode:    config.ModeStream,
+				Type:    "cli",
+				Command: "sh",
+				Args:    []string{"-c", `printf "ok"`},
+			},
+		},
+	}
+
+	if origWD, err := os.Getwd(); err == nil {
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+	}
+	m, err := NewAppModel(cfg, workDir)
+	if err != nil {
+		t.Fatalf("NewAppModel error: %v", err)
+	}
+	m.SetShellHistoryPath(filepath.Join(tmp, ".bash_history"))
+	m.SetModelDiscoverer(nil)
+	m.Update(tea.WindowSizeMsg{Width: 90, Height: 16})
+	defer m.Cleanup()
+
+	_, shellCmd := m.executeShellInput("seq 1 60")
+	if shellCmd == nil {
+		t.Fatalf("expected shell cmd, errMsg=%q", m.errMsg)
+	}
+	tab := m.currentTab()
+
+	// Chunk 1 já excede o limite da Página 1 (25 linhas para viewport ~13 linhas).
+	var chunk1 strings.Builder
+	for i := 1; i <= 25; i++ {
+		chunk1.WriteString("ITEM_A_")
+		chunk1.WriteString(strings.Repeat("0", 2))
+		if i == 1 {
+			chunk1.WriteString("FIRST")
+		}
+		if i == 25 {
+			chunk1.WriteString("PAGE2_MARKER")
+		}
+		chunk1.WriteByte('\n')
+	}
+	m.handleShellChunk(shellChunkMsg{runID: tab.ShellRunID, chunk: shell.Chunk{Text: chunk1.String()}})
+
+	if !tab.VistaLazyActive {
+		t.Fatal("expected VistaLazyActive after chunk 1")
+	}
+	callsAfterChunk1 := countCalls()
+	if callsAfterChunk1 != 1 {
+		t.Fatalf("expected exactly 1 vista call for page 1, got %d", callsAfterChunk1)
+	}
+	if !strings.Contains(tab.RawContent, "ITEM_A_00FIRST") {
+		t.Fatalf("expected page 1 content rendered, got:\n%s", tab.RawContent)
+	}
+	if strings.Contains(tab.RawContent, "PAGE2_MARKER") {
+		t.Fatalf("page 2 content MUST NOT be rendered while locked on page 1:\n%s", tab.RawContent)
+	}
+	argsBytes, _ := os.ReadFile(lastArgsFile)
+	if !strings.Contains(string(argsBytes), "--height ") {
+		t.Fatalf("expected --height flag passed to vista --static, got %q", string(argsBytes))
+	}
+
+	// Chunk 2 chega com mais 35 linhas enquanto ainda está streaming:
+	// - Tudo é salvo no buffer completo (tab.ShellBuf)
+	// - Total de páginas cresce
+	// - Terminal permanece TRAVADO na Página 1 (YOffset=0) e ZERO chamadas extras ao vista!
+	tab.ShellLastVistaRender = time.Now().Add(-2 * time.Second) // garante que NÃO é apenas throttle de tempo
+	var chunk2 strings.Builder
+	for i := 26; i <= 60; i++ {
+		chunk2.WriteString("ITEM_B_STREAM_OVERFLOW\n")
+	}
+	m.handleShellChunk(shellChunkMsg{runID: tab.ShellRunID, chunk: shell.Chunk{Text: chunk2.String()}})
+	if got := countCalls(); got != callsAfterChunk1 {
+		t.Fatalf("expected page 1 locked with zero extra vista calls during overflow streaming, had %d now %d", callsAfterChunk1, got)
+	}
+	if info := m.tabPageInfo(tab); info.Current != 1 || info.Total < 4 {
+		t.Fatalf("expected locked on page 1 with >=4 total pages buffered, got %d/%d", info.Current, info.Total)
+	}
+	if tab.Viewport.YOffset != 0 {
+		t.Fatalf("expected viewport locked at top (0), got %d", tab.Viewport.YOffset)
+	}
+
+	// Done também NÃO re-renderiza nem desce quando Página 1 já estava cheia e travada.
+	m.handleShellChunk(shellChunkMsg{runID: tab.ShellRunID, chunk: shell.Chunk{Done: true}})
+	if got := countCalls(); got != callsAfterChunk1 {
+		t.Fatalf("expected Done not to re-render locked page 1, had %d now %d", callsAfterChunk1, got)
+	}
+	if !strings.Contains(tab.ShellBuf.String(), "ITEM_B_STREAM_OVERFLOW") {
+		t.Fatal("expected full buffer preserved in tab.ShellBuf")
+	}
+
+	// Somente ao passar para a Página 2 (`→`) é que faz lazy loading e renderiza a Página 2!
+	_, nextCmd := m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if nextCmd == nil || countCalls() != callsAfterChunk1+1 {
+		t.Fatalf("expected lazy load of page 2 on Right arrow, calls=%d cmd=%v", countCalls(), nextCmd)
+	}
+	if info := m.tabPageInfo(tab); info.Current != 2 {
+		t.Fatalf("expected page 2 after Right arrow, got %d/%d", info.Current, info.Total)
+	}
+	if strings.Contains(tab.RawContent, "ITEM_A_00FIRST") {
+		t.Fatalf("page 2 should contain only page 2 slice, not page 1 start:\n%s", tab.RawContent)
+	}
+
+	// /vista toggle OFF exibe o buffer completo em texto puro sem perder nenhuma linha.
+	m.executeCommand("/vista toggle")
+	if tab.VistaLazyActive {
+		t.Fatal("expected VistaLazyActive=false after toggle off")
+	}
+	if !strings.Contains(tab.RawContent, "ITEM_A_00FIRST") || !strings.Contains(tab.RawContent, "ITEM_B_STREAM_OVERFLOW") {
+		t.Fatal("expected full buffered output intact after toggling vista off")
 	}
 }

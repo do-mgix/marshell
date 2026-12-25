@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"time"
 
 	"marshell/internal/agent"
 	"marshell/internal/shell"
@@ -34,14 +35,15 @@ type Tab struct {
 	RawContent string
 
 	// Estado de comandos :!cmd executando (ou já encerrados) nesta sub-página
-	ShellCmd      string
-	ShellDir      string
-	ShellBuf      strings.Builder
-	ShellRunning  bool
-	ShellRunID    int
-	ShellCh       <-chan shell.Chunk
-	ShellCancel   context.CancelFunc
-	ShellExitInfo string
+	ShellCmd             string
+	ShellDir             string
+	ShellBuf             strings.Builder
+	ShellRunning         bool
+	ShellRunID           int
+	ShellCh              <-chan shell.Chunk
+	ShellCancel          context.CancelFunc
+	ShellExitInfo        string
+	ShellLastVistaRender time.Time
 
 	// Estado de agente de pesquisa persistente rodando em segundo plano nesta sub-página
 	AgentProc           *agent.PersistentSession
@@ -53,17 +55,40 @@ type Tab struct {
 	// Estado de documentos (:view / :help)
 	DocPath  string
 	DocRawMD string
+
+	// Paginação lazy por buffer para o renderizador vista (renderiza apenas 1 página por vez)
+	VistaPages        []string
+	VistaPageIdx      int
+	VistaRenderedPage int
+	VistaRenderedSrc  string
+	VistaPageW        int
+	VistaPageH        int
+	VistaLazyActive   bool
+}
+
+func (t *Tab) clearVistaLazy() {
+	if t == nil {
+		return
+	}
+	t.VistaPages = nil
+	t.VistaPageIdx = 0
+	t.VistaRenderedPage = -1
+	t.VistaRenderedSrc = ""
+	t.VistaPageW = 0
+	t.VistaPageH = 0
+	t.VistaLazyActive = false
 }
 
 func newEmptyTab(id, width, height int) *Tab {
 	vp := viewport.New(max(10, width), max(3, height))
 	vp.SetContent("")
 	return &Tab{
-		ID:         id,
-		Kind:       TabEmpty,
-		Title:      "vazio",
-		Viewport:   vp,
-		AutoScroll: true,
+		ID:                id,
+		Kind:              TabEmpty,
+		Title:             "vazio",
+		Viewport:          vp,
+		AutoScroll:        true,
+		VistaRenderedPage: -1,
 	}
 }
 

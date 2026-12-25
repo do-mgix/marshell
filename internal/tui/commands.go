@@ -16,6 +16,7 @@ const (
 	CmdReset    CommandKind = "reset"
 	CmdSession  CommandKind = "session"
 	CmdView     CommandKind = "view"
+	CmdVista    CommandKind = "vista"
 	CmdHelp     CommandKind = "help"
 	CmdQuit     CommandKind = "quit"
 )
@@ -40,6 +41,8 @@ func AllCommandSpecs() []CommandSpec {
 		{Name: "dispatch", Insert: "dispatch ", Usage: "/dispatch <agente> [arquivo.md]", Description: "Despacha um .md de pesquisa para um subagente no work_dir", NeedsArg: true},
 		{Name: "view", Insert: "view", Usage: "/view [arquivo.md]", Description: "Visualiza um arquivo .md em uma sub-página (alias: /open)"},
 		{Name: "open", Insert: "open", Usage: "/open [arquivo.md]", Description: "Alias para /view"},
+		{Name: "vista", Insert: "vista", Usage: "/vista [arquivo]", Description: "Abre arquivo (ou última resposta / picker .md) no vista --play (typewriter)"},
+		{Name: "vista toggle", Insert: "vista toggle", Usage: "/vista toggle", Description: "Alterna entre vista --static e glamour no viewport atual"},
 		{Name: "reset", Insert: "reset", Usage: "/reset", Description: "Rotaciona sessão (agy) ou limpa/arquiva contexto local"},
 		{Name: "session", Insert: "session", Usage: "/session", Description: "Abre picker fuzzy de sessões persistidas"},
 		{Name: "session list", Insert: "session list", Usage: "/session list", Description: "Lista sessões persistidas no picker fuzzy (atalho: Ctrl+s)"},
@@ -161,6 +164,17 @@ func completeCommandArgs(raw string, ctx CompletionContext) []CompletionItem {
 			return filterArgItems(cmd+" ", prefix, ctx.MarkdownFiles, nil, true)
 		}
 
+	case "vista":
+		if len(fields) == 1 || (len(fields) == 2 && !hasTrailingSpace) {
+			prefix := ""
+			if len(fields) == 2 {
+				prefix = strings.ToLower(fields[1])
+			}
+			cands := append([]string{"toggle"}, ctx.MarkdownFiles...)
+			descs := map[string]string{"toggle": "Alterna entre vista --static e glamour no viewport"}
+			return filterArgItems("vista ", prefix, cands, descs, true)
+		}
+
 	case "dir":
 		if len(fields) == 1 || (len(fields) == 2 && !hasTrailingSpace) {
 			prefix := ""
@@ -221,6 +235,7 @@ type Command struct {
 	AgentName     string
 	AgentModel    string
 	FilePath      string
+	VistaToggle   bool
 	SessionAction string // "new" | "list" | "load" | "title"
 	SessionID     string
 	SessionName   string
@@ -374,6 +389,20 @@ func ParseCommand(input string) (Command, error) {
 		cmd := Command{Kind: CmdView, Raw: raw}
 		if len(args) == 1 {
 			cmd.FilePath = args[0]
+		}
+		return cmd, nil
+
+	case "vista":
+		if len(args) > 1 {
+			return Command{}, errors.New("uso: /vista [caminho/arquivo | toggle]")
+		}
+		cmd := Command{Kind: CmdVista, Raw: raw}
+		if len(args) == 1 {
+			if strings.EqualFold(args[0], "toggle") {
+				cmd.VistaToggle = true
+			} else {
+				cmd.FilePath = args[0]
+			}
 		}
 		return cmd, nil
 

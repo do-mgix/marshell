@@ -29,6 +29,12 @@ default_agent = "agy-research"
 # dangerously_skip_permissions = false
 # yolo = false
 
+[vista]
+enabled = true
+binary = "vista"
+static_args = []
+play_args = ["--anim", "typewriter", "--fps", "30"]
+
 favorite_dirs = [
   "~/.marshell/docs",
   "~/projetos",
@@ -101,6 +107,13 @@ type AgentConfig struct {
 	ContextPath          string   `toml:"context_path"`
 }
 
+type VistaConfig struct {
+	Enabled    bool     `toml:"enabled"`
+	Binary     string   `toml:"binary"`
+	StaticArgs []string `toml:"static_args"`
+	PlayArgs   []string `toml:"play_args"`
+}
+
 type Config struct {
 	ResearchDir          string        `toml:"research_dir"`
 	DefaultWorkDir       string        `toml:"default_work_dir"`
@@ -109,6 +122,7 @@ type Config struct {
 	SessionsDir          string        `toml:"sessions_dir"`
 	DangerouslySkipPerms bool          `toml:"dangerously_skip_permissions"`
 	Yolo                 bool          `toml:"yolo"`
+	Vista                VistaConfig   `toml:"vista"`
 	FavoriteDirs         []string      `toml:"favorite_dirs"`
 	Agents               []AgentConfig `toml:"agents"`
 	ConfigPath           string        `toml:"-"`
@@ -251,6 +265,12 @@ func (c *Config) normalizeAndValidate() error {
 	case "enter", "ctrl+s", "ctrl+enter":
 	default:
 		return fmt.Errorf("submit_key inválida %q (use enter, ctrl+s ou ctrl+enter)", c.SubmitKey)
+	}
+
+	if strings.TrimSpace(c.Vista.Binary) == "" {
+		c.Vista.Binary = "vista"
+	} else {
+		c.Vista.Binary = ExpandPath(c.Vista.Binary)
 	}
 
 	expandedFavs := make([]string, 0, len(c.FavoriteDirs))
